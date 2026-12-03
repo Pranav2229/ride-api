@@ -158,7 +158,37 @@ app.use(`${process.env.BASE_NAVIGATE}user/payment`, Paymentrouter)
 app.use(`${process.env.BASE_NAVIGATE}admin`, Adminrouter)
 
 
+app.get('/delete-account', (req, res) => {
+  res.send(`
+    <!DOCTYPE html>
+    <html>
+    <head><title>Account Deletion - BuddyRide</title></head>
+    <body style="font-family: sans-serif; max-width: 600px; margin: 40px auto; padding: 20px;">
+      <h1>Account and Data Deletion Request</h1>
+      <p><strong>App Name:</strong> BuddyRide</p>
 
+      <h2>How to Request Deletion</h2>
+      <p>Send an email to <strong>supportbuddyride@gmail.com</strong> with the subject "Account Deletion Request".</p>
+      <p>Include the phone number or email address you registered with so we can locate your account.</p>
+
+      <h2>Data We Delete</h2>
+      <ul>
+        <li>Your account profile (name, phone number, email)</li>
+        <li>Saved addresses and preferences</li>
+        <li>App usage data</li>
+      </ul>
+
+      <h2>Data We Retain (and Why)</h2>
+      <ul>
+        <li>Ride history and payment records: retained for 8 years as required by tax and accounting regulations.</li>
+        <li>Data related to unresolved disputes or fraud prevention: retained until the matter is resolved.</li>
+      </ul>
+
+      <p>We will process your request within 7 business days.</p>
+    </body>
+    </html>
+  `);
+});
 app.get('/', (req, res) => {
     res.status(200).json({
         status: "success",

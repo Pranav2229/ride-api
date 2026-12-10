@@ -2245,27 +2245,27 @@ const toggleOnline = async (req, res) => {
             }
 
             // 3. Bank
-            const bankCheck = await pool.query(
-                `SELECT id, verification_status FROM public.driver_bank_details
-         WHERE driver_id = $1 LIMIT 1`,
-                [driver_id]
-            );
+        //     const bankCheck = await pool.query(
+        //         `SELECT id, verification_status FROM public.driver_bank_details
+        //  WHERE driver_id = $1 LIMIT 1`,
+        //         [driver_id]
+        //     );
 
-            if (bankCheck.rows.length === 0) {
-                return res.status(400).json({
-                    success: false,
-                    message: "Please add your bank details before going online.",
-                    field: "bank",
-                });
-            }
+            // if (bankCheck.rows.length === 0) {
+            //     return res.status(400).json({
+            //         success: false,
+            //         message: "Please add your bank details before going online.",
+            //         field: "bank",
+            //     });
+            // }
 
-            if (bankCheck.rows[0].verification_status !== "APPROVED") {
-                return res.status(400).json({
-                    success: false,
-                    message: "Your bank details are pending verification.",
-                    field: "bank",
-                });
-            }
+            // if (bankCheck.rows[0].verification_status !== "APPROVED") {
+            //     return res.status(400).json({
+            //         success: false,
+            //         message: "Your bank details are pending verification.",
+            //         field: "bank",
+            //     });
+            // }
         }
 
         // ✅ All checks passed — proceed
@@ -2966,7 +2966,8 @@ const getOnboardingStatus = async (req, res) => {
         const bankApproved = bankSubmitted && bank?.verification_status === "APPROVED";
 
         // ---------- OVERALL ----------
-        const canGoOnline = documentsApproved && vehicleApproved && bankApproved;
+        const canGoOnline = documentsApproved && vehicleApproved 
+        // && bankApproved;
 
         return res.status(200).json({
             success: true,

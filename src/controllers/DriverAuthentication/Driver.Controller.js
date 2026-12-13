@@ -2518,6 +2518,623 @@ const getOnboardingStatus = async (req, res) => {
   }
 };
 
+const getPendingPayments = async (req, res) => {
+    try {
+        const driver_id = req.user.userId;
+
+        const result = await pool.query(
+            `SELECT
+         r.id AS ride_id,
+         r.ride_unique_id,
+         r.pickup_address,
+         r.drop_address,
+         r.distance,
+         r.final_amount,
+         r.payment_method,
+         r.payment_status,
+         r.ride_completed_at,
+         r.created_at,
+         u.full_name AS customer_name,
+         u.phone AS customer_phone
+       FROM public.rides r
+       LEFT JOIN public.users u ON u.id = r.user_id
+       WHERE r.driver_id = $1
+         AND r.ride_status = 'COMPLETED'
+         AND r.payment_status = 'PENDING'
+       ORDER BY r.ride_completed_at DESC NULLS LAST, r.created_at DESC`,
+            [driver_id]
+        );
+
+        const total = result.rows.reduce(
+            (sum, r) => sum + Number(r.final_amount || 0),
+            0
+        );
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                count: result.rows.length,
+                total_pending: Math.round(total * 100) / 100,
+                rides: result.rows.map((r) => ({
+                    ride_id: r.ride_id,
+                    ride_unique_id: r.ride_unique_id,
+                    pickup_address: r.pickup_address,
+                    drop_address: r.drop_address,
+                    distance: r.distance,
+                    final_amount: Number(r.final_amount || 0),
+                    payment_method: r.payment_method,
+                    payment_status: r.payment_status,
+                    completed_at: r.ride_completed_at,
+                    created_at: r.created_at,
+                    customer: {
+                        full_name: r.customer_name,
+                        phone: r.customer_phone,
+                    },
+                })),
+            },
+        });
+    } catch (error) {
+        console.error("Get Pending Payments Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const getDriverRideById = async (req, res) => {
+    try {
+        const driverId = req.user.userId;   // or req.driver.id depending on your auth
+        const { id } = req.params;
+
+        if (!/^\d+$/.test(id)) {
+            return res.status(400).json({ success: false, message: "Invalid ride id" });
+        }
+
+        const { rows: [ride] } = await pool.query(
+            `SELECT id, user_id, driver_id, ride_status,
+              payment_method, payment_status, final_amount
+       FROM rides
+       WHERE id = $1 AND driver_id = $2
+       LIMIT 1`,
+            [id, driverId]
+        );
+
+        if (!ride) {
+            return res.status(404).json({ success: false, message: "Ride not found" });
+        }
+
+        return res.json({ success: true, data: ride });
+    } catch (e) {
+        console.error("getDriverRideById error:", e);
+        return res.status(500).json({ success: false, message: e.message });
+    }
+};
+
+const uploadDriverAvatar = async (req, res) => {
+    try {
+        const driverId = req.user?.userId;
+        if (!driverId) {
+            return res.status(401).json({ success: false, message: "Unauthorized" });
+        }
+        if (!req.file) {
+            return res.status(400).json({ success: false, message: "No file uploaded" });
+        }
+
+        const relativeUrl = `/uploads/profile/${req.file.filename}`;
+
+        const result = await pool.query(
+            `UPDATE public.drivers
+         SET profile_image = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2
+       RETURNING id, profile_image`,
+            [relativeUrl, driverId]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({ success: false, message: "Driver not found" });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Profile picture updated",
+            data: { profile_image: relativeUrl },
+        });
+    } catch (err) {
+        console.error("uploadDriverAvatar error:", err);
+        return res.status(500).json({ success: false, message: "Upload failed" });
+    }
+};
+
+const savePushToken = async (req, res) => {
+    try {
+        const driver_id = req.user.userId;
+        const { push_token } = req.body;
+        if (!push_token) {
+            return res.status(400).json({ success: false, message: "Push token required" });
+        }
+        await pool.query(
+            `UPDATE public.drivers SET push_token = $1, updated_at = NOW() WHERE id = $2`,
+            [push_token, driver_id]
+        );
+        return res.json({ success: true });
+    } catch (e) {
+        console.error("savePushToken error:", e);
+        return res.status(500).json({ success: false, message: e.message });
+    }
+};
+
+const rechargeDriverWallet = async (req, res) => {
+    try {
+        const driver_id = req.user.userId;
+        const { amount } = req.body;
+
+        const numericAmount = Number(amount);
+        if (!Number.isFinite(numericAmount) || numericAmount <= 0 || numericAmount > 100000) {
+            return res.status(400).json({
+                success: false,
+                message: "Amount must be between 1 and 100000",
+            });
+        }
+
+        const result = await pool.query(
+            `SELECT public.credit_driver_wallet($1, $2, $3) AS resp`,
+            [driver_id, numericAmount, "Wallet recharge"]
+        );
+
+        const resp = result.rows[0].resp;
+        if (!resp.success) {
+            return res.status(400).json(resp);
+        }
+
+        return res.status(200).json(resp);
+    } catch (error) {
+        console.error("Recharge Driver Wallet Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const updateMuteStatus = async (req, res) => {
+    try {
+        const driverId = req.user.userId;
+        const { is_muted } = req.body;
+
+        if (typeof is_muted !== "boolean") {
+            return res.status(400).json({ success: false, message: "is_muted must be a boolean" });
+        }
+
+        await pool.query(
+            `UPDATE public.drivers 
+       SET is_phone_muted = $1, updated_at = NOW() 
+       WHERE id = $2`,
+            [is_muted, driverId]
+        );
+
+        return res.status(200).json({ success: true });
+    } catch (error) {
+        console.error("Update Mute Status Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+//for forget password 
+
+const requestDriverPasswordResetOTP = async (req, res) => {
+    try {
+        const { email } = req.body;
+
+        if (!email || !String(email).trim()) {
+            return res.status(400).json({
+                success: false,
+                message: "Email is required"
+            });
+        }
+
+        const normalizedEmail = String(email).trim().toLowerCase();
+
+        // Find driver using registered email
+        const driverResult = await pool.query(
+            `SELECT id, full_name, email
+             FROM public.drivers
+             WHERE LOWER(email) = $1
+             LIMIT 1`,
+            [normalizedEmail]
+        );
+
+        // Use a generic response to avoid revealing whether an email exists
+        if (driverResult.rows.length === 0) {
+            return res.status(200).json({
+                success: true,
+                message: "If the email is registered, an OTP will be sent."
+            });
+        }
+
+        const driver = driverResult.rows[0];
+
+        // Generate a 6-digit OTP and hash it
+const otp = crypto.randomInt(100000, 1000000).toString();
+
+const otpHash = crypto
+    .createHash("sha256")
+    .update(otp)
+    .digest("hex");
+
+// Invalidate previous active reset OTPs
+await pool.query(
+    `UPDATE public.driver_password_reset_otps
+     SET expires_at = CURRENT_TIMESTAMP
+     WHERE driver_id = $1
+       AND is_verified = FALSE
+       AND expires_at > CURRENT_TIMESTAMP`,
+    [driver.id]
+);
+
+// Store new hashed OTP with 10-minute expiry
+await pool.query(
+    `INSERT INTO public.driver_password_reset_otps
+        (driver_id, otp_hash, expires_at, is_verified,
+         attempts, created_at)
+     VALUES ($1, $2, CURRENT_TIMESTAMP + INTERVAL '10 minutes',
+             FALSE, 0, CURRENT_TIMESTAMP)`,
+    [driver.id, otpHash]
+);
+
+        // Send OTP using existing EmailJS service
+        const emailResult = await sendOtpEmail({
+            toEmail: driver.email,
+            toName: driver.full_name,
+            otpCode: otp,
+            purpose: "forgot_password"
+        });
+
+        // if (!emailResult.sent) {
+        //     return res.status(500).json({
+        //         success: false,
+        //         message: "Unable to send OTP email. Please try again."
+        //     });
+        // }
+
+        if (!emailResult.sent) {
+
+    await pool.query(
+        `UPDATE public.driver_password_reset_otps
+         SET expires_at = CURRENT_TIMESTAMP
+         WHERE driver_id = $1
+           AND otp_hash = $2
+           AND is_verified = FALSE`,
+        [driver.id, otpHash]
+    );
+
+    return res.status(500).json({
+        success: false,
+        message: "Unable to send OTP email. Please try again."
+    });
+}
+
+        return res.status(200).json({
+            success: true,
+            message: "If the email is registered, an OTP will be sent."
+        });
+
+    } catch (error) {
+        console.error("Request Driver Password Reset OTP Error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Something went wrong while requesting password reset."
+        });
+    }
+};
+
+
+const verifyDriverPasswordResetOTP = async (req, res) => {
+    const client = await pool.connect();
+
+    try {
+        const { email, otp } = req.body;
+
+        if (!email || !String(email).trim()) {
+            return res.status(400).json({
+                success: false,
+                message: "Email is required"
+            });
+        }
+
+        if (!otp || !/^\d{6}$/.test(String(otp).trim())) {
+            return res.status(400).json({
+                success: false,
+                message: "Enter a valid 6-digit OTP"
+            });
+        }
+
+        const normalizedEmail = String(email).trim().toLowerCase();
+
+        // Find driver
+        const driverResult = await client.query(
+            `SELECT id
+             FROM public.drivers
+             WHERE LOWER(email) = $1
+             LIMIT 1`,
+            [normalizedEmail]
+        );
+
+        if (driverResult.rows.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid or expired OTP"
+            });
+        }
+
+        const driverId = driverResult.rows[0].id;
+
+        await client.query("BEGIN");
+
+        // Get latest reset OTP and lock its row
+        const otpResult = await client.query(
+            `SELECT id, otp_hash, expires_at, is_verified, attempts
+             FROM public.driver_password_reset_otps
+             WHERE driver_id = $1
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1
+             FOR UPDATE`,
+            [driverId]
+        );
+
+        if (otpResult.rows.length === 0) {
+            await client.query("ROLLBACK");
+
+            return res.status(400).json({
+                success: false,
+                message: "Invalid or expired OTP"
+            });
+        }
+
+        const resetRecord = otpResult.rows[0];
+
+        if (
+            resetRecord.is_verified ||
+            new Date(resetRecord.expires_at) <= new Date() ||
+            Number(resetRecord.attempts) >= 5
+        ) {
+            await client.query("ROLLBACK");
+
+            return res.status(400).json({
+                success: false,
+                message: "OTP is invalid or expired. Please request a new OTP."
+            });
+        }
+
+        // Hash entered OTP
+        const enteredOtpHash = crypto
+            .createHash("sha256")
+            .update(String(otp).trim())
+            .digest("hex");
+
+        // Check OTP
+        if (enteredOtpHash !== resetRecord.otp_hash) {
+            await client.query(
+                `UPDATE public.driver_password_reset_otps
+                 SET attempts = attempts + 1,
+                     expires_at = CASE
+                         WHEN attempts + 1 >= 5
+                         THEN CURRENT_TIMESTAMP
+                         ELSE expires_at
+                     END
+                 WHERE id = $1`,
+                [resetRecord.id]
+            );
+
+            await client.query("COMMIT");
+
+            return res.status(400).json({
+                success: false,
+                message: "Incorrect OTP"
+            });
+        }
+
+        // Mark OTP as verified
+        await client.query(
+            `UPDATE public.driver_password_reset_otps
+             SET is_verified = TRUE,
+                 verified_at = CURRENT_TIMESTAMP
+             WHERE id = $1`,
+            [resetRecord.id]
+        );
+
+        await client.query("COMMIT");
+
+        // Generate short-lived password reset token
+        const resetToken = jwt.sign(
+            {
+                userId: driverId,
+                otpId: resetRecord.id,
+                purpose: "driver_password_reset"
+            },
+            process.env.JWT_ACCESS_SECRET,
+            { expiresIn: "10m" }
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "OTP verified successfully",
+            data: {
+                resetToken
+            }
+        });
+
+    } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+
+        console.error(
+            "Verify Driver Password Reset OTP Error:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message: "Something went wrong while verifying OTP"
+        });
+
+    } finally {
+        client.release();
+    }
+};
+
+
+const resetDriverPassword = async (req, res) => {
+    const client = await pool.connect();
+
+    try {
+        const { resetToken, newPassword, confirmPassword } = req.body;
+
+        if (!resetToken || !newPassword || !confirmPassword) {
+            return res.status(400).json({
+                success: false,
+                message: "Reset token, new password and confirm password are required"
+            });
+        }
+
+        if (String(newPassword).length < 8) {
+            return res.status(400).json({
+                success: false,
+                message: "Password must be at least 8 characters long"
+            });
+        }
+
+        if (newPassword !== confirmPassword) {
+            return res.status(400).json({
+                success: false,
+                message: "New password and confirm password do not match"
+            });
+        }
+
+        // Verify reset token
+        let decoded;
+
+        try {
+            decoded = jwt.verify(
+                resetToken,
+                process.env.JWT_ACCESS_SECRET
+            );
+        } catch (error) {
+            return res.status(401).json({
+                success: false,
+                message: "Invalid or expired reset token"
+            });
+        }
+
+        if (
+            decoded.purpose !== "driver_password_reset" ||
+            !decoded.userId ||
+            !decoded.otpId
+        ) {
+            return res.status(401).json({
+                success: false,
+                message: "Invalid password reset token"
+            });
+        }
+
+        await client.query("BEGIN");
+
+        // Check verified OTP and its expiry
+        const otpResult = await client.query(
+            `SELECT id, driver_id
+             FROM public.driver_password_reset_otps
+             WHERE id = $1
+               AND driver_id = $2
+               AND is_verified = TRUE
+               AND expires_at > CURRENT_TIMESTAMP
+             FOR UPDATE`,
+            [decoded.otpId, decoded.userId]
+        );
+
+        if (otpResult.rows.length === 0) {
+            await client.query("ROLLBACK");
+
+            return res.status(400).json({
+                success: false,
+                message: "Password reset session expired. Please verify OTP again."
+            });
+        }
+
+        // Update password
+        // Keeping the same password format as the existing Login_Driver procedure.
+        await client.query(
+            `UPDATE public.drivers
+             SET password = $1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $2`,
+            [String(newPassword).trim(), decoded.userId]
+        );
+
+        // Expire OTP so the reset token cannot be reused
+        await client.query(
+            `UPDATE public.driver_password_reset_otps
+             SET expires_at = CURRENT_TIMESTAMP
+             WHERE id = $1`,
+            [decoded.otpId]
+        );
+
+        await client.query("COMMIT");
+
+        return res.status(200).json({
+            success: true,
+            message: "Driver password reset successfully. Please login with your new password."
+        });
+
+    } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+
+        console.error("Reset Driver Password Error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Something went wrong while resetting password"
+        });
+
+    } finally {
+        client.release();
+    }
+};
+
+// module.exports = {
+//     loginDriver,
+//     registerDriver,
+//     updateDriverProfile,
+//     acceptRide,
+//     startRide,
+//     completeRide,
+//     updateDriverLocation,
+//     getDriverEarnings,
+//     verifyDriverOTP,
+//     uploadDriverDocument,
+//     getDriverDocumentStatus,
+//     upsertVehicleDetails,
+//     getVehicleDetails,
+//     getBankDetails,
+//     upsertBankDetails,
+//     toggleOnline,
+//     getDriverStatus,
+//     getCurrentRide,
+//     markArrived,
+//     // payForRide
+//     markRidePaid,
+//     reportPaymentIssue,
+//     getDriverRides,
+//     getDriverWallet,
+//     getDriverNotifications,
+//     markDriverNotificationRead,
+//     markAllDriverNotificationsRead,
+//     createDriverNotification,
+
+//     getOnboardingStatus
+//     getOnboardingStatus,
+//     getPendingPayments,
+//     getDriverRideById,
+//     rechargeDriverWallet,
+//     savePushToken,
+//     requestDriverPasswordResetOTP,
+//     verifyDriverPasswordResetOTP,
+//     resetDriverPassword
+
+// };
 module.exports = {
     loginDriver,
     registerDriver,
@@ -2547,5 +3164,12 @@ module.exports = {
     markDriverNotificationRead,
     markAllDriverNotificationsRead,
     createDriverNotification,
-    getOnboardingStatus
+    getOnboardingStatus,
+    getPendingPayments,
+    getDriverRideById,
+    rechargeDriverWallet,
+    savePushToken,
+    requestDriverPasswordResetOTP,
+    verifyDriverPasswordResetOTP,
+    resetDriverPassword
 };

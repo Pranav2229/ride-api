@@ -33,7 +33,19 @@ const {
   markDriverNotificationRead,
   markAllDriverNotificationsRead,
   createDriverNotification,
-  getOnboardingStatus
+
+
+  getPendingPayments,
+  getOnboardingStatus,
+  getDriverRideById,
+  uploadDriverAvatar,
+  savePushToken,
+  rechargeDriverWallet,
+  updateMuteStatus,
+  requestDriverPasswordResetOTP,
+  verifyDriverPasswordResetOTP,
+  resetDriverPassword
+
 } = require('../../controllers/DriverAuthentication/Driver.Controller.js');
 const uploadDocument = require("../../middleware/uploadDocument.js")
 const authMiddleware = require("../../middleware/Auth.token.js");
@@ -138,6 +150,68 @@ router.put(
       .trim()
   ],
   updateDriverProfile
+);
+
+// Forgot Password - Request OTP
+router.post(
+  "/forgot_password/request_otp",
+  [
+    body("email")
+      .trim()
+      .notEmpty()
+      .withMessage("Email is required")
+      .isEmail()
+      .withMessage("Enter a valid email address"),
+  ],
+  validate,
+  requestDriverPasswordResetOTP
+);
+
+// Forgot Password - Verify OTP
+router.post(
+  "/forgot_password/verify_otp",
+  [
+    body("email")
+      .trim()
+      .notEmpty()
+      .withMessage("Email is required")
+      .isEmail()
+      .withMessage("Enter a valid email address"),
+
+    body("otp")
+      .trim()
+      .notEmpty()
+      .withMessage("OTP is required")
+      .isLength({ min: 6, max: 6 })
+      .withMessage("OTP must be 6 digits")
+      .isNumeric()
+      .withMessage("OTP must contain only numbers"),
+  ],
+  validate,
+  verifyDriverPasswordResetOTP
+);
+
+// Forgot Password - Reset Password
+router.post(
+  "/forgot_password/reset_password",
+  [
+    body("resetToken")
+      .trim()
+      .notEmpty()
+      .withMessage("Reset token is required"),
+
+    body("newPassword")
+      .isString()
+      .isLength({ min: 8 })
+      .withMessage("Password must be at least 8 characters long"),
+
+    body("confirmPassword")
+      .isString()
+      .notEmpty()
+      .withMessage("Confirm password is required"),
+  ],
+  validate,
+  resetDriverPassword
 );
 
 router.post(

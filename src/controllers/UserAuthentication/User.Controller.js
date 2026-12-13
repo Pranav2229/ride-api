@@ -2166,6 +2166,482 @@ const rateRide = async (req, res) => {
   }
 };
 
+
+const getUnpaidRides = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { rows } = await pool.query(
+      `SELECT id, ride_unique_id, ride_status, payment_status, payment_method,
+              final_amount, pickup_address, drop_address, ride_completed_at
+       FROM rides
+       WHERE user_id = $1
+         AND ride_status = 'COMPLETED'
+         AND payment_status <> 'PAID'
+         AND payment_method <> 'Cash'
+       ORDER BY ride_completed_at DESC NULLS LAST
+       LIMIT 1`,
+      [userId]
+    );
+
+    return res.json({
+      success: true,
+      data: rows.length > 0 ? rows[0] : null,
+    });
+  } catch (e) {
+    console.error("getUnpaidRides error:", e);
+    return res.status(500).json({ success: false, message: e.message });
+  }
+};
+
+const uploadUserAvatar = async (req, res) => {
+  try {
+    const userId = req.user?.userId;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "Unauthorized" });
+    }
+    if (!req.file) {
+      return res.status(400).json({ success: false, message: "No file uploaded" });
+    }
+
+    // Relative path served by app.use("/uploads", static)
+    const relativeUrl = `/uploads/profile/${req.file.filename}`;
+
+    // Update DB
+    const result = await pool.query(
+      `UPDATE public.users
+         SET profile_image = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2
+       RETURNING id, profile_image`,
+      [relativeUrl, userId]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Profile picture updated",
+      data: { profile_image: relativeUrl },
+    });
+  } catch (err) {
+    console.error("uploadUserAvatar error:", err);
+    return res.status(500).json({ success: false, message: "Upload failed" });
+  }
+};
+
+const reverseGeocodeController = async (req, res) => {
+  try {
+    const { lat, lng } = req.query;
+
+    const latitude = parseFloat(String(lat));
+    const longitude = parseFloat(String(lng));
+
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+      return res.status(400).json({
+        success: false,
+        message: "lat and lng are required and must be numbers",
+      });
+    }
+
+    if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid coordinates",
+      });
+    }
+
+    const result = await reverseGeocode(latitude, longitude);
+
+    return res.status(200).json({
+      success: true,
+      data: result,
+    });
+  } catch (error) {
+    console.error("Reverse Geocode Controller Error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to reverse geocode",
+    });
+  }
+};
+
+
+// ==========================================
+// CUSTOMER FORGOT PASSWORD - REQUEST OTP
+// ==========================================
+const requestUserPasswordResetOTP = async (req, res) => {
+  try {
+    const email = String(req.body.email || "").trim().toLowerCase();
+
+    if (!email) {
+      return res.status(400).json({
+        success: false,
+        message: "Email is required"
+      });
+    }
+
+    const userResult = await pool.query(
+      `SELECT id, full_name, email
+       FROM public.users
+       WHERE LOWER(email) = $1
+       LIMIT 1`,
+      [email]
+    );
+
+    // Do not reveal whether an email is registered.
+    if (userResult.rows.length === 0) {
+      return res.status(200).json({
+        success: true,
+        message: "If the email is registered, an OTP will be sent."
+      });
+    }
+
+    const user = userResult.rows[0];
+
+    // Generate a 6-digit OTP and hash it.
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpHash = crypto.createHash("sha256").update(otp).digest("hex");
+
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+    // Expire previous reset OTPs for this customer.
+    await pool.query(
+      `UPDATE public.user_password_reset_otps
+       SET expires_at = CURRENT_TIMESTAMP
+       WHERE user_id = $1`,
+      [user.id]
+    );
+
+    // Save the hashed OTP.
+    const otpResult = await pool.query(
+      `INSERT INTO public.user_password_reset_otps
+       (user_id, otp_hash, expires_at, is_verified, attempts)
+       VALUES ($1, $2, $3, FALSE, 0)
+       RETURNING id`,
+      [user.id, otpHash, expiresAt]
+    );
+
+    const otpId = otpResult.rows[0].id;
+
+    // Send OTP to the registered email.
+    try {
+      const emailResult = await sendOtpEmail({
+        toEmail: user.email,
+        toName: user.full_name,
+        otpCode: otp,
+        purpose: "forgot_password"
+      });
+
+      if (emailResult?.sent === false) {
+        throw new Error("OTP email could not be sent");
+      }
+    } catch (emailError) {
+      await pool.query(
+        `UPDATE public.user_password_reset_otps
+         SET expires_at = CURRENT_TIMESTAMP
+         WHERE id = $1`,
+        [otpId]
+      );
+
+      console.error("Customer Forgot Password Email Error:", emailError);
+
+      return res.status(500).json({
+        success: false,
+        message: "Unable to send OTP. Please try again."
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "OTP sent successfully to your registered email."
+    });
+
+  } catch (error) {
+    console.error("Request Customer Password Reset OTP Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Internal Server Error"
+    });
+  }
+};
+
+
+// ==========================================
+// CUSTOMER FORGOT PASSWORD - VERIFY OTP
+// ==========================================
+const verifyUserPasswordResetOTP = async (req, res) => {
+  const client = await pool.connect();
+
+  try {
+    const email = String(req.body.email || "").trim().toLowerCase();
+    const otp = String(req.body.otp || "").trim();
+
+    if (!email || !/^\d{6}$/.test(otp)) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid email and 6-digit OTP are required"
+      });
+    }
+
+    await client.query("BEGIN");
+
+    const userResult = await client.query(
+      `SELECT id
+       FROM public.users
+       WHERE LOWER(email) = $1
+       LIMIT 1`,
+      [email]
+    );
+
+    if (userResult.rows.length === 0) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        success: false,
+        message: "Invalid or expired OTP"
+      });
+    }
+
+    const userId = userResult.rows[0].id;
+
+    const otpResult = await client.query(
+      `SELECT id, otp_hash, expires_at, is_verified, attempts
+       FROM public.user_password_reset_otps
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1
+       FOR UPDATE`,
+      [userId]
+    );
+
+    if (otpResult.rows.length === 0) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        success: false,
+        message: "Invalid or expired OTP"
+      });
+    }
+
+    const otpRecord = otpResult.rows[0];
+
+    if (
+      otpRecord.is_verified ||
+      new Date(otpRecord.expires_at) <= new Date() ||
+      otpRecord.attempts >= 5
+    ) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        success: false,
+        message: "OTP expired or maximum attempts reached"
+      });
+    }
+
+    const submittedHash = crypto
+      .createHash("sha256")
+      .update(otp)
+      .digest("hex");
+
+    const storedHashBuffer = Buffer.from(otpRecord.otp_hash, "hex");
+    const submittedHashBuffer = Buffer.from(submittedHash, "hex");
+
+    const isMatch =
+      storedHashBuffer.length === submittedHashBuffer.length &&
+      crypto.timingSafeEqual(storedHashBuffer, submittedHashBuffer);
+
+    if (!isMatch) {
+      const newAttempts = otpRecord.attempts + 1;
+
+      await client.query(
+        `UPDATE public.user_password_reset_otps
+         SET attempts = $1,
+             expires_at = CASE
+               WHEN $1 >= 5 THEN CURRENT_TIMESTAMP
+               ELSE expires_at
+             END
+         WHERE id = $2`,
+        [newAttempts, otpRecord.id]
+      );
+
+      await client.query("COMMIT");
+
+      return res.status(400).json({
+        success: false,
+        message: "Invalid OTP"
+      });
+    }
+
+    await client.query(
+      `UPDATE public.user_password_reset_otps
+       SET is_verified = TRUE,
+           verified_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [otpRecord.id]
+    );
+
+    await client.query("COMMIT");
+
+    // Generate a temporary password reset token.
+    const resetToken = jwt.sign(
+      {
+        userId,
+        otpId: otpRecord.id,
+        purpose: "user_password_reset"
+      },
+      process.env.JWT_ACCESS_SECRET,
+      { expiresIn: "10m" }
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "OTP verified successfully",
+      resetToken
+    });
+
+  } catch (error) {
+    await client.query("ROLLBACK");
+
+    console.error("Verify Customer Password Reset OTP Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Internal Server Error"
+    });
+  } finally {
+    client.release();
+  }
+};
+
+
+// ==========================================
+// CUSTOMER FORGOT PASSWORD - RESET PASSWORD
+// ==========================================
+const resetUserPassword = async (req, res) => {
+  const client = await pool.connect();
+
+  try {
+    const { resetToken, newPassword, confirmPassword } = req.body;
+
+    if (!resetToken || !newPassword || !confirmPassword) {
+      return res.status(400).json({
+        success: false,
+        message: "Reset token, new password and confirm password are required"
+      });
+    }
+
+    if (String(newPassword).length < 8) {
+      return res.status(400).json({
+        success: false,
+        message: "Password must be at least 8 characters"
+      });
+    }
+
+    if (newPassword !== confirmPassword) {
+      return res.status(400).json({
+        success: false,
+        message: "Passwords do not match"
+      });
+    }
+
+    let decoded;
+
+    try {
+      decoded = jwt.verify(
+        resetToken,
+        process.env.JWT_ACCESS_SECRET
+      );
+    } catch (tokenError) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid or expired reset token"
+      });
+    }
+
+    if (
+      decoded.purpose !== "user_password_reset" ||
+      !decoded.userId ||
+      !decoded.otpId
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid reset token"
+      });
+    }
+
+    await client.query("BEGIN");
+
+    const otpResult = await client.query(
+      `SELECT id
+       FROM public.user_password_reset_otps
+       WHERE id = $1
+         AND user_id = $2
+         AND is_verified = TRUE
+         AND expires_at > CURRENT_TIMESTAMP
+       FOR UPDATE`,
+      [decoded.otpId, decoded.userId]
+    );
+
+    if (otpResult.rows.length === 0) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        success: false,
+        message: "OTP verification expired. Please request a new OTP."
+      });
+    }
+
+    // Keep the same password storage format as existing customer login.
+    const updateResult = await client.query(
+      `UPDATE public.users
+       SET password = $1,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2
+       RETURNING id`,
+      [newPassword, decoded.userId]
+    );
+
+    if (updateResult.rows.length === 0) {
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        success: false,
+        message: "Customer not found"
+      });
+    }
+
+    // Make this reset OTP unusable again.
+    await client.query(
+      `UPDATE public.user_password_reset_otps
+       SET expires_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [decoded.otpId]
+    );
+
+    await client.query("COMMIT");
+
+    return res.status(200).json({
+      success: true,
+      message: "Password reset successfully. Please login with your new password."
+    });
+
+  } catch (error) {
+    await client.query("ROLLBACK");
+
+    console.error("Reset Customer Password Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Internal Server Error"
+    });
+  } finally {
+    client.release();
+  }
+};
+
+
 module.exports = {
   searchPlacesController,
   getRouteController,
@@ -2200,5 +2676,12 @@ module.exports = {
   completeReferral,
   estimateFares,
   rateRide,
-  getRideById
+  getRideById,
+  getUnpaidRides,
+  uploadUserAvatar,
+  reverseGeocodeController,
+  requestUserPasswordResetOTP,
+  verifyUserPasswordResetOTP,
+  resetUserPassword,
+
 };

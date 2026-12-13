@@ -1,7 +1,11 @@
 const express = require('express');
 const router = express.Router();
+// const {
+//   body,
+// } = require("express-validator");
 const {
   body,
+  validationResult
 } = require("express-validator");
 const {
   loginUser,
@@ -32,8 +36,30 @@ const {
   getRouteController,
   estimateFares,
   rateRide,
-  getRideById
+
+  getRideById,
+  getUnpaidRides,
+  uploadUserAvatar,
+  reverseGeocodeController,
+  requestUserPasswordResetOTP,
+  verifyUserPasswordResetOTP,
+  resetUserPassword,
+
 } = require('../../controllers/UserAuthentication/User.Controller.js');
+
+const validateRequest = (req, res, next) => {
+  const errors = validationResult(req);
+
+  if (!errors.isEmpty()) {
+    return res.status(400).json({
+      success: false,
+      errors: errors.array()
+    });
+  }
+
+  next();
+};
+
 const authMiddleware = require("../../middleware/Auth.token.js");
 
 // router.post('/register', registerUser);
@@ -79,6 +105,58 @@ router.post(
       .withMessage("Gender must be Male, Female or Other")
   ],
   registerUser
+);
+
+// CUSTOMER FORGOT PASSWORD
+
+router.post(
+  "/forgot_password/request_otp",
+  [
+    body("email")
+      .notEmpty()
+      .withMessage("Email is required")
+      .isEmail()
+      .withMessage("Enter a valid email")
+  ],
+  requestUserPasswordResetOTP
+);
+
+router.post(
+  "/forgot_password/verify_otp",
+  [
+    body("email")
+      .notEmpty()
+      .withMessage("Email is required")
+      .isEmail()
+      .withMessage("Enter a valid email"),
+
+    body("otp")
+      .notEmpty()
+      .withMessage("OTP is required")
+      .isLength({ min: 6, max: 6 })
+      .isNumeric()
+      .withMessage("Enter a valid 6-digit OTP")
+  ],
+  verifyUserPasswordResetOTP
+);
+
+router.post(
+  "/forgot_password/reset_password",
+  [
+    body("resetToken")
+      .notEmpty()
+      .withMessage("Reset token is required"),
+
+    body("newPassword")
+      .notEmpty()
+      .isLength({ min: 8 })
+      .withMessage("Password must be at least 8 characters"),
+
+    body("confirmPassword")
+      .notEmpty()
+      .withMessage("Confirm password is required")
+  ],
+  resetUserPassword
 );
 
 router.put(

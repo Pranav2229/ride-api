@@ -2306,10 +2306,13 @@ const getRideById = async (req, res) => {
          d.rating     AS driver_avg_rating,
          d.current_latitude  AS driver_current_lat,     -- ✅ from drivers
          d.current_longitude AS driver_current_lng,     -- ✅ from drivers
-         v.vehicle_type, v.vehicle_number, v.vehicle_model, v.vehicle_color
+         v.vehicle_type, v.vehicle_number, v.vehicle_model, v.vehicle_color,
+         dbd.upi_id   AS driver_upi_id 
        FROM public.rides r
        LEFT JOIN public.drivers  d ON d.id = r.driver_id
        LEFT JOIN public.vehicles v ON v.id = r.vehicle_id
+              LEFT JOIN public.driver_bank_details dbd ON dbd.driver_id = d.id  -- ✅ NEW
+
        WHERE r.id = $1 AND r.user_id = $2
        LIMIT 1`,
       [id, userId]
@@ -2331,6 +2334,7 @@ const getRideById = async (req, res) => {
         vehicle_number: r.vehicle_number,
         vehicle_model: r.vehicle_model,
         vehicle_color: r.vehicle_color,
+        upi_id: r.driver_upi_id, 
       }
       : null;
 

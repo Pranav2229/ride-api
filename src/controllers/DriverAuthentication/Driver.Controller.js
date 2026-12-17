@@ -1208,59 +1208,59 @@ const completeRide = async (req, res) => {
             }
 
             // Case B: Cash Payment (Customer pays cash in hand, Platform debits commission from driver wallet)
-            else if (ride.payment_method === "Cash") {
-                const client = await pool.connect();
-                try {
-                    await client.query("BEGIN");
+            // else if (ride.payment_method === "Cash") {
+            //     const client = await pool.connect();
+            //     try {
+            //         await client.query("BEGIN");
 
-                    const existingTx = await client.query(
-                        `SELECT id FROM public.driver_wallet_transactions 
-                         WHERE ride_id = $1 AND type = 'COMMISSION' LIMIT 1`,
-                        [ride.id]
-                    ).catch(() => ({ rows: [] }));
+            //         const existingTx = await client.query(
+            //             `SELECT id FROM public.driver_wallet_transactions 
+            //              WHERE ride_id = $1 AND type = 'COMMISSION' LIMIT 1`,
+            //             [ride.id]
+            //         ).catch(() => ({ rows: [] }));
 
-                    if (existingTx.rows.length === 0 && ride.driver_id && commission > 0) {
-                        const driverRes = await client.query(
-                            `SELECT wallet_balance FROM public.drivers WHERE id = $1 FOR UPDATE`,
-                            [ride.driver_id]
-                        );
-                        if (driverRes.rows.length > 0) {
-                            const driverBal = Number(driverRes.rows[0].wallet_balance || 0);
-                            const newDriverBal = driverBal - commission;
-                            await client.query(
-                                `UPDATE public.drivers SET wallet_balance = $1, updated_at = NOW() WHERE id = $2`,
-                                [newDriverBal, ride.driver_id]
-                            );
-                            await client.query(
-                                `INSERT INTO public.driver_wallet_transactions
-                                   (driver_id, type, amount, balance_after, ride_id, description, created_at)
-                                 VALUES ($1, 'COMMISSION', $2, $3, $4, $5, NOW())`,
-                                [
-                                    ride.driver_id,
-                                    commission,
-                                    newDriverBal,
-                                    ride.id,
-                                    `Platform commission for cash ride #${ride.id}`
-                                ]
-                            ).catch((txErr) => console.warn("driver_wallet_transactions insert warning:", txErr.message));
-                            console.log(`✅ Driver ${ride.driver_id} debited ₹${commission} commission for cash ride #${ride.id}`);
-                        }
-                    }
+            //         if (existingTx.rows.length === 0 && ride.driver_id && commission > 0) {
+            //             const driverRes = await client.query(
+            //                 `SELECT wallet_balance FROM public.drivers WHERE id = $1 FOR UPDATE`,
+            //                 [ride.driver_id]
+            //             );
+            //             if (driverRes.rows.length > 0) {
+            //                 const driverBal = Number(driverRes.rows[0].wallet_balance || 0);
+            //                 const newDriverBal = driverBal - commission;
+            //                 await client.query(
+            //                     `UPDATE public.drivers SET wallet_balance = $1, updated_at = NOW() WHERE id = $2`,
+            //                     [newDriverBal, ride.driver_id]
+            //                 );
+            //                 await client.query(
+            //                     `INSERT INTO public.driver_wallet_transactions
+            //                        (driver_id, type, amount, balance_after, ride_id, description, created_at)
+            //                      VALUES ($1, 'COMMISSION', $2, $3, $4, $5, NOW())`,
+            //                     [
+            //                         ride.driver_id,
+            //                         commission,
+            //                         newDriverBal,
+            //                         ride.id,
+            //                         `Platform commission for cash ride #${ride.id}`
+            //                     ]
+            //                 ).catch((txErr) => console.warn("driver_wallet_transactions insert warning:", txErr.message));
+            //                 console.log(`✅ Driver ${ride.driver_id} debited ₹${commission} commission for cash ride #${ride.id}`);
+            //             }
+            //         }
 
-                    await client.query(
-                        `UPDATE public.rides SET payment_status = 'PAID', updated_at = NOW() WHERE id = $1`,
-                        [ride.id]
-                    );
-                    ride.payment_status = "PAID";
+            //         await client.query(
+            //             `UPDATE public.rides SET payment_status = 'PAID', updated_at = NOW() WHERE id = $1`,
+            //             [ride.id]
+            //         );
+            //         ride.payment_status = "PAID";
 
-                    await client.query("COMMIT");
-                } catch (cashErr) {
-                    await client.query("ROLLBACK").catch(() => { });
-                    console.error("Cash ride commission debit error:", cashErr);
-                } finally {
-                    client.release();
-                }
-            }
+            //         await client.query("COMMIT");
+            //     } catch (cashErr) {
+            //         await client.query("ROLLBACK").catch(() => { });
+            //         console.error("Cash ride commission debit error:", cashErr);
+            //     } finally {
+            //         client.release();
+            //     }
+            // }
         }
 
         // =====================================================

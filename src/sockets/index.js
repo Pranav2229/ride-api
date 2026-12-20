@@ -182,7 +182,6 @@ const initSocket = (server) => {
         //             const text = String(message || "").trim();
         //             if (!text || text.length > 1000) return;
 
-        //             // Load ride + determine role + verify chat not locked
         //             const { rows } = await pool.query(
         //                 `SELECT id, user_id, driver_id, ride_status FROM public.rides WHERE id = $1 LIMIT 1`,
         //                 [rId]
@@ -207,21 +206,26 @@ const initSocket = (server) => {
         //                 [rId, role, callerId, text]
         //             );
 
-        //             const msg = {
+        //             const payload = {
+        //                 rideId: rId,
         //                 id: String(inserted.rows[0].id),
         //                 sender_type: inserted.rows[0].sender_type,
-        //                 sender_id: inserted.rows[0].sender_id,       // ← ADD THIS
+        //                 sender_id: inserted.rows[0].sender_id,
         //                 message: inserted.rows[0].message,
         //                 created_at: inserted.rows[0].created_at,
-        //                 tempId: tempId || null,
         //             };
 
-        //             io.to(`ride:${rId}`).emit("chat_message", { rideId: rId, ...msg });
+        //             // ✅ Broadcast to OTHER sockets (not the sender)
+        //             io.to(`ride:${rId}`).except(socket.id).emit("chat_message", payload);
+
+        //             // ✅ Echo to sender only (with tempId for optimistic replace + banner skip)
+        //             socket.emit("chat_message", { ...payload, tempId: tempId || null });
         //         } catch (e) {
         //             console.log("chat_send error:", e.message);
         //             socket.emit("chat_error", { message: "Failed to send message" });
         //         }
         //     });
+
         socket.on("chat_send", async ({ rideId, message, tempId }) => {
             try {
                 const callerId = socket.user?.userId;
@@ -232,7 +236,13 @@ const initSocket = (server) => {
                 if (!text || text.length > 1000) return;
 
                 const { rows } = await pool.query(
-                    `SELECT id, user_id, driver_id, ride_status FROM public.rides WHERE id = $1 LIMIT 1`,
+                    `SELECT r.id, r.user_id, r.driver_id, r.ride_status,
+                            u.full_name AS user_name,
+                            d.full_name AS driver_name
+                     FROM public.rides r
+                     LEFT JOIN public.users u ON u.id = r.user_id
+                     LEFT JOIN public.drivers d ON d.id = r.driver_id
+                     WHERE r.id = $1 LIMIT 1`,
                     [rId]
                 );
                 if (rows.length === 0) return;
@@ -255,19 +265,37 @@ const initSocket = (server) => {
                     [rId, role, callerId, text]
                 );
 
+                const senderName = role === "USER"
+                    ? (ride.user_name || "Customer")
+                    : (ride.driver_name || "Driver");
+
                 const payload = {
                     rideId: rId,
                     id: String(inserted.rows[0].id),
                     sender_type: inserted.rows[0].sender_type,
                     sender_id: inserted.rows[0].sender_id,
+                    sender_name: senderName,
                     message: inserted.rows[0].message,
                     created_at: inserted.rows[0].created_at,
                 };
 
-                // ✅ Broadcast to OTHER sockets (not the sender)
-                io.to(`ride:${rId}`).except(socket.id).emit("chat_message", payload);
+                // Target recipient:
+                // 1. ride room (if recipient is currently looking at ChatScreen)
+                // 2. recipient personal room (if recipient is anywhere else in app)
+                // 3. recipient direct socket id from onlineDrivers / onlineUsers
+                const recipientRoom = role === "USER" ? `driver:${ride.driver_id}` : `user:${ride.user_id}`;
+                const recipientSocketId = role === "USER"
+                    ? onlineDrivers.get(Number(ride.driver_id))
+                    : onlineUsers.get(Number(ride.user_id));
 
-                // ✅ Echo to sender only (with tempId for optimistic replace + banner skip)
+                let broadcast = io.to(`ride:${rId}`).to(recipientRoom);
+                if (recipientSocketId) {
+                    broadcast = broadcast.to(recipientSocketId);
+                }
+                broadcast.except(socket.id).emit("chat_message", payload);
+                console.log(`💬 chat_message emitted from ${role} (${callerId}) → ride:${rId} & ${recipientRoom}`);
+
+                // Echo to sender only (with tempId for optimistic replace + banner skip)
                 socket.emit("chat_message", { ...payload, tempId: tempId || null });
             } catch (e) {
                 console.log("chat_send error:", e.message);

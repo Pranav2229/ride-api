@@ -20,7 +20,7 @@ app.use(cors({
     origin: "*", // Allow multiple domains
     credentials: true,
     methods: "GET,HEAD,PUT,PATCH,POST,DELETE",
-    allowedHeaders: "Content-Type, Authorization"
+    allowedHeaders: "Content-Type, Authorization, x-session-token, Cache-Control, Pragma"
 }));
 
 app.use(helmet({
@@ -159,7 +159,7 @@ app.use(`${process.env.BASE_NAVIGATE}admin`, Adminrouter)
 
 
 app.get('/delete-account', (req, res) => {
-  res.send(`
+    res.send(`
     <!DOCTYPE html>
     <html>
     <head><title>Account Deletion - BuddyRide</title></head>

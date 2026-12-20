@@ -335,11 +335,60 @@ const getMessages = async (req, res) => {
   }
 };
 
-// ============================================================
-// POST /rides/:rideId/messages
-// Sends a message via HTTP (fallback) — also emits to socket.
-// Main flow uses socket "chat_send"; this exists as a backup.
-// ============================================================
+
+// const sendMessage = async (req, res) => {
+//   try {
+//     const ctx = await loadRideForChat(req, res);
+//     if (!ctx) return;
+
+//     if (ctx.isLocked) {
+//       return res.status(400).json({ success: false, message: "Chat locked for this ride" });
+//     }
+
+//     const errors = validationResult(req);
+//     if (!errors.isEmpty()) {
+//       return res.status(400).json({ success: false, errors: errors.array() });
+//     }
+
+//     const text = String(req.body.message || "").trim();
+//     if (!text || text.length > 1000) {
+//       return res.status(400).json({ success: false, message: "Message must be 1–1000 chars" });
+//     }
+
+//     // ✅ Read tempId from request body (client sends it)
+//     const tempId = String(req.body.tempId || "").trim() || null;
+
+//     const { rows } = await pool.query(
+//       `INSERT INTO public.ride_messages (ride_id, sender_type, sender_id, message)
+//        VALUES ($1, $2, $3, $4)
+//        RETURNING id, sender_type, sender_id, message, created_at`,
+//       [ctx.ride.id, ctx.role, ctx.callerId, text]
+//     );
+
+//     const payload = {
+//       rideId: ctx.ride.id,
+//       id: String(rows[0].id),
+//       sender_type: rows[0].sender_type,
+//       sender_id: rows[0].sender_id,
+//       message: rows[0].message,
+//       created_at: rows[0].created_at,
+//     };
+
+//     // ✅ Broadcast to everyone with tempId — the sender's own client uses
+//     //    tempId to skip the banner; the recipient ignores it.
+//     try {
+//       getIO().to(`ride:${ctx.ride.id}`).emit("chat_message", { ...payload, tempId });
+//     } catch (e) {
+//       console.log("emit chat_message error:", e.message);
+//     }
+
+//     return res.status(201).json({ success: true, data: { ...payload, tempId } });
+//   } catch (e) {
+//     console.error("sendMessage error:", e);
+//     return res.status(500).json({ success: false, message: "Failed to send message" });
+//   }
+// };
+
 const sendMessage = async (req, res) => {
   try {
     const ctx = await loadRideForChat(req, res);
@@ -369,19 +418,44 @@ const sendMessage = async (req, res) => {
       [ctx.ride.id, ctx.role, ctx.callerId, text]
     );
 
+    // Fetch names for notification banner
+    const { rows: rideRows } = await pool.query(
+      `SELECT r.id, r.user_id, r.driver_id,
+              u.full_name AS user_name,
+              d.full_name AS driver_name
+       FROM public.rides r
+       LEFT JOIN public.users u ON u.id = r.user_id
+       LEFT JOIN public.drivers d ON d.id = r.driver_id
+       WHERE r.id = $1 LIMIT 1`,
+      [ctx.ride.id]
+    );
+    const rideDetails = rideRows[0] || ctx.ride;
+    const senderName = ctx.role === "USER"
+      ? (rideDetails.user_name || "Customer")
+      : (rideDetails.driver_name || "Driver");
+
     const payload = {
       rideId: ctx.ride.id,
       id: String(rows[0].id),
       sender_type: rows[0].sender_type,
       sender_id: rows[0].sender_id,
+      sender_name: senderName,
       message: rows[0].message,
       created_at: rows[0].created_at,
     };
 
-    // ✅ Broadcast to everyone with tempId — the sender's own client uses
-    //    tempId to skip the banner; the recipient ignores it.
     try {
-      getIO().to(`ride:${ctx.ride.id}`).emit("chat_message", { ...payload, tempId });
+      const recipientRoom = ctx.role === "USER" ? `driver:${ctx.ride.driver_id}` : `user:${ctx.ride.user_id}`;
+      const { onlineDrivers, onlineUsers } = require("../../sockets/socketStore");
+      const recipientSocketId = ctx.role === "USER"
+        ? onlineDrivers.get(Number(ctx.ride.driver_id))
+        : onlineUsers.get(Number(ctx.ride.user_id));
+
+      let target = getIO().to(`ride:${ctx.ride.id}`).to(recipientRoom);
+      if (recipientSocketId) {
+        target = target.to(recipientSocketId);
+      }
+      target.emit("chat_message", { ...payload, tempId });
     } catch (e) {
       console.log("emit chat_message error:", e.message);
     }
@@ -392,6 +466,7 @@ const sendMessage = async (req, res) => {
     return res.status(500).json({ success: false, message: "Failed to send message" });
   }
 };
+
 
 module.exports = {
   refreshToken,

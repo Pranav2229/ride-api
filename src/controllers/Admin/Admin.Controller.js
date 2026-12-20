@@ -4,6 +4,7 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const { validationResult } = require("express-validator");
 const { emitDriverKycUpdate } = require("../../sockets/RideSocket/ride.socket.js");
+const { syncDriverOverallVerification } = require("../../utils/driverVerification.js");
 
 const BASE_URL = process.env.API_BASE_URL
 
@@ -109,6 +110,28 @@ const adminLogin = async (req, res) => {
   }
 };
 
+async function enrichTodayKpis(todayObj) {
+  const base = { ...(todayObj || {}) };
+  try {
+    const { rows } = await pool.query(
+      `SELECT COUNT(*)::int AS completed_today,
+              COALESCE(SUM(final_amount), 0)::numeric(12,2) AS ride_revenue_today,
+              COALESCE(SUM(commission_amount), 0)::numeric(12,2) AS commission_today
+       FROM public.rides
+       WHERE UPPER(COALESCE(ride_status, '')) = 'COMPLETED'
+         AND COALESCE(ride_completed_at, created_at)::date = CURRENT_DATE`
+    );
+    if (rows.length > 0) {
+      base.revenue = Number(rows[0].ride_revenue_today || 0);
+      base.commission = Number(rows[0].commission_today || 0);
+      base.completed_rides = Number(rows[0].completed_today || 0);
+    }
+  } catch (err) {
+    console.warn("enrichTodayKpis warning:", err.message);
+  }
+  return base;
+}
+
 const getDashboardKpis = async (req, res) => {
   try {
     const result = await pool.query(`CALL public.admin_dashboard_kpis(NULL)`);
@@ -123,10 +146,12 @@ const getDashboardKpis = async (req, res) => {
       return res.status(400).json({ success: false, message: response.message });
     }
 
+    const today = await enrichTodayKpis(response.today);
+
     return res.status(200).json({
       success: true,
       data: {
-        today: response.today,
+        today,
         live: response.live,
       },
     });
@@ -256,10 +281,12 @@ const getDashboardOverview = async (req, res) => {
     const live = liveResult.rows[0]?.p_response;
     const cancels = cancelsResult.rows[0]?.p_response;
 
+    const today = kpis?.success ? await enrichTodayKpis(kpis.today) : null;
+
     return res.status(200).json({
       success: true,
       data: {
-        kpis: kpis?.success ? { today: kpis.today, live: kpis.live } : null,
+        kpis: kpis?.success ? { today, live: kpis.live } : null,
         alerts: alerts?.success ? alerts.data : null,
         charts: charts?.success ? charts.data : null,
         live_rides: live?.success ? live.data : [],
@@ -542,13 +569,27 @@ const updateDocumentStatus = async (req, res) => {
       return res.status(400).json({ success: false, message: response?.message || "Failed" });
     }
 
-    // Socket to driver
-    emitDriverKycUpdate(driverId, response.data.overall_status, reason);
+    // Keep driver PENDING until BOTH documents and vehicle are verified (bank is optional)
+    const synced = await syncDriverOverallVerification(driverId);
+    const responseData = {
+      ...(response.data || {}),
+      overall_status: synced.overallStatus,
+      vehicle_verified: synced.vehicleVerified,
+      docs_approved: synced.docsApproved,
+    };
+
+    // Socket to driver with real overall KYC status
+    emitDriverKycUpdate(driverId, synced.overallStatus, reason);
 
     return res.status(200).json({
       success: true,
-      message: response.message,
-      data: response.data,
+      message:
+        synced.overallStatus === "APPROVED"
+          ? "Documents and vehicle verified — driver KYC is now approved"
+          : synced.docsApproved && !synced.vehicleVerified
+          ? "Document verified. Driver remains pending until vehicle is also verified."
+          : response.message,
+      data: responseData,
     });
   } catch (error) {
     console.error("updateDocumentStatus error:", error);
@@ -646,12 +687,24 @@ const updateKycSection = async (req, res) => {
       return res.status(400).json({ success: false, message: response?.message || "Failed" });
     }
 
-    emitDriverKycUpdate(driverId, status, reason);
+    // Recompute driver overall status: requires both documents & vehicle (bank is optional)
+    const synced = await syncDriverOverallVerification(driverId);
+    const responseData = {
+      ...(response.data || {}),
+      overall_status: synced.overallStatus,
+      vehicle_verified: synced.vehicleVerified,
+      docs_approved: synced.docsApproved,
+    };
+
+    emitDriverKycUpdate(driverId, synced.overallStatus, reason);
 
     return res.status(200).json({
       success: true,
-      message: response.message,
-      data: response.data,
+      message:
+        synced.overallStatus === "APPROVED"
+          ? `${section} verified — driver KYC is now approved`
+          : response.message,
+      data: responseData,
     });
   } catch (error) {
     console.error("updateKycSection error:", error);
@@ -773,6 +826,8 @@ const toggleDriverBlock = async (req, res) => {
   }
 };
 
+const extended = require("./AdminExtended.Controller.js");
+
 module.exports = {
   adminLogin,
   getDashboardKpis,
@@ -793,5 +848,6 @@ module.exports = {
   getCustomers,
   toggleCustomerBlock,
   getDrivers,
-  toggleDriverBlock
+  toggleDriverBlock,
+  ...extended,
 };

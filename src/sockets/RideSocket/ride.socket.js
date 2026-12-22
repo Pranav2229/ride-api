@@ -1,39 +1,34 @@
 const { getIO } = require("../index");
+const { Expo } = require("expo-server-sdk");
+
 const {
     onlineDrivers,
     onlineUsers
 } = require("../socketStore");
+const expo = new Expo();
 
-// const emitRideToDrivers = (
-//     drivers,
-//     rideData
-// ) => {
-
+// before adding ringtown
+// const emitRideToDrivers = (drivers, rideData) => {
 //     const io = getIO();
 
 //     drivers.forEach(driver => {
-
-//         const socketId =
-//             onlineDrivers.get(
-//                 Number(driver.driver_id)
-//             );
-
+//         const socketId = onlineDrivers.get(Number(driver.driver_id));
 //         if (socketId) {
-
-//             io.to(socketId).emit(
-//                 "new_ride",
-//                 rideData
-//             );
+//             io.to(socketId).emit("new_ride", rideData);
+//             console.log(`✅ new_ride emitted to driver ${driver.driver_id}`);
+//         } else {
+//             console.log(`❌ No socketId for driver ${driver.driver_id}`);
 //         }
 //     });
 // };
 
-const emitRideToDrivers = (drivers, rideData) => {
+
+const emitRideToDrivers = async (drivers, rideData) => {
     const io = getIO();
-
-
+    let pushMessages = [];
 
     drivers.forEach(driver => {
+        // 1. Socket (foreground - app is open)
         const socketId = onlineDrivers.get(Number(driver.driver_id));
         if (socketId) {
             io.to(socketId).emit("new_ride", rideData);
@@ -41,7 +36,38 @@ const emitRideToDrivers = (drivers, rideData) => {
         } else {
             console.log(`❌ No socketId for driver ${driver.driver_id}`);
         }
+        console.log("Token type:", typeof driver.push_token, "Value:", driver.push_token);
+        // 2. Push notification (background - app minimized or killed)
+        if (driver.push_token && Expo.isExpoPushToken(driver.push_token)) {
+
+            const isMuted = driver.is_phone_muted === true;
+
+            pushMessages.push({
+                to: driver.push_token,
+                sound: isMuted ? null : 'ride_ringtone.mp3', // ✅ Now it respects silent mode
+                title: 'New Ride Request! 🚕',
+                body: `Pickup: ${rideData.pickup_address} | Fare: ₹${rideData.final_amount}`,
+                priority: 'high',
+                channelId: isMuted ? 'ride-alerts-silent' : 'ride-alerts',
+                data: { rideId: rideData.id },
+            });
+        }
     });
+
+    // 3. Send pushes
+    if (pushMessages.length > 0) {
+        let chunks = expo.chunkPushNotifications(pushMessages);
+        for (let chunk of chunks) {
+            try {
+                let ticketChunk = await expo.sendPushNotificationsAsync(chunk);
+                console.log("🎫 RAW TICKET RESPONSE:", JSON.stringify(ticketChunk, null, 2));
+
+                console.log(`✅ Sent ${ticketChunk.length} background pushes`);
+            } catch (error) {
+                console.error("❌ Error sending push chunk:", error);
+            }
+        }
+    }
 };
 
 const emitRideAccepted = (
@@ -138,27 +164,33 @@ const emitRideCompleted = (
 
 const emitRideCancelled = (userIdOrDriverId, data, recipientType) => {
     const io = getIO();
-    const socketId =
-        recipientType === "DRIVER"
-            ? onlineDrivers.get(Number(userIdOrDriverId))
-            : onlineUsers.get(Number(userIdOrDriverId));
+    const id = Number(userIdOrDriverId);
+    const room =
+        recipientType === "DRIVER" ? `driver:${id}` : `user:${id}`;
 
-    if (socketId) {
-        io.to(socketId).emit("ride_cancelled", data);
-    }
+    console.log(`📤 ride_cancelled → ${room}`, data);
+    io.to(room).emit("ride_cancelled", data);
 };
 
+// const emitRidePaid = (recipientId, data, recipientType = "USER") => {
+//     const io = getIO();
+//     const socketId =
+//         recipientType === "DRIVER"
+//             ? onlineDrivers.get(Number(recipientId))
+//             : onlineUsers.get(Number(recipientId));
+
+//     if (socketId) {
+//         io.to(socketId).emit("ride_paid", data);
+//     }
+// };
 const emitRidePaid = (recipientId, data, recipientType = "USER") => {
     const io = getIO();
-    const socketId =
-        recipientType === "DRIVER"
-            ? onlineDrivers.get(Number(recipientId))
-            : onlineUsers.get(Number(recipientId));
-
-    if (socketId) {
-        io.to(socketId).emit("ride_paid", data);
-    }
+    const id = Number(recipientId);
+    const room = recipientType === "DRIVER" ? `driver:${id}` : `user:${id}`;
+    io.to(room).emit("ride_paid", data);
+    console.log(`📤 ride_paid → ${room}`, data);
 };
+
 
 /**
  * Notify BOTH the customer and the driver that a ride has been paid.
@@ -166,50 +198,72 @@ const emitRidePaid = (recipientId, data, recipientType = "USER") => {
  * confirms cash collection.
  */
 const emitPaymentCompleted = (userId, driverId, rideId, amount, method) => {
-  try {
-    const io = getIO();
-    if (!io) {
-      console.log("⚠️ payment_completed SKIPPED — io is null");
-      return;
+    try {
+        const io = getIO();
+        if (!io) {
+            console.log("⚠️ payment_completed SKIPPED — io is null");
+            return;
+        }
+
+        const payload = {
+            rideId,
+            ride_id: rideId,          // ✅ both naming conventions
+            amount,
+            method,
+            paidAt: new Date().toISOString(),
+        };
+
+        console.log("📤 emitPaymentCompleted payload:", payload);
+        console.log("📤 onlineUsers size:", onlineUsers.size);
+        console.log("📤 onlineDrivers size:", onlineDrivers.size);
+
+        // ─── Customer ───
+        const userSocket = onlineUsers.get(Number(userId));
+        if (userSocket) {
+            io.to(userSocket).emit("payment_completed", payload);
+            console.log(`✅ payment_completed → user ${userId} (socket ${userSocket})`);
+        } else {
+            console.log(`⚠️ SKIPPED user ${userId} — not in onlineUsers`);
+        }
+
+        // ─── Driver ───
+        if (driverId) {
+            const driverSocket = onlineDrivers.get(Number(driverId));
+            if (driverSocket) {
+                io.to(driverSocket).emit("payment_completed", payload);
+                console.log(`✅ payment_completed → driver ${driverId} (socket ${driverSocket})`);
+            } else {
+                console.log(`⚠️ SKIPPED driver ${driverId} — not in onlineDrivers`);
+                console.log(`   onlineDrivers keys: [${[...onlineDrivers.keys()].join(", ")}]`);
+            }
+        } else {
+            console.log("⚠️ SKIPPED driver — driverId is null");
+        }
+    } catch (e) {
+        console.error("❌ emitPaymentCompleted error:", e);
     }
+};
 
-    const payload = {
-      rideId,
-      ride_id: rideId,          // ✅ both naming conventions
-      amount,
-      method,
-      paidAt: new Date().toISOString(),
-    };
+const emitDriverKycUpdate = (driverId, status, reason = null) => {
+    try {
+        const io = getIO();
+        if (!io) return;
 
-    console.log("📤 emitPaymentCompleted payload:", payload);
-    console.log("📤 onlineUsers size:", onlineUsers.size);
-    console.log("📤 onlineDrivers size:", onlineDrivers.size);
-
-    // ─── Customer ───
-    const userSocket = onlineUsers.get(Number(userId));
-    if (userSocket) {
-      io.to(userSocket).emit("payment_completed", payload);
-      console.log(`✅ payment_completed → user ${userId} (socket ${userSocket})`);
-    } else {
-      console.log(`⚠️ SKIPPED user ${userId} — not in onlineUsers`);
+        const driverSocket = onlineDrivers.get(Number(driverId));
+        if (driverSocket) {
+            io.to(driverSocket).emit("driver_kyc_update", {
+                driver_id: driverId,
+                status,          // 'APPROVED' | 'REJECTED'
+                reason,
+                updated_at: new Date().toISOString(),
+            });
+            console.log(`✅ driver_kyc_update → driver ${driverId}: ${status}`);
+        } else {
+            console.log(`⚠️ driver ${driverId} not online — KYC update not delivered`);
+        }
+    } catch (e) {
+        console.error("emitDriverKycUpdate error:", e);
     }
-
-    // ─── Driver ───
-    if (driverId) {
-      const driverSocket = onlineDrivers.get(Number(driverId));
-      if (driverSocket) {
-        io.to(driverSocket).emit("payment_completed", payload);
-        console.log(`✅ payment_completed → driver ${driverId} (socket ${driverSocket})`);
-      } else {
-        console.log(`⚠️ SKIPPED driver ${driverId} — not in onlineDrivers`);
-        console.log(`   onlineDrivers keys: [${[...onlineDrivers.keys()].join(", ")}]`);
-      }
-    } else {
-      console.log("⚠️ SKIPPED driver — driverId is null");
-    }
-  } catch (e) {
-    console.error("❌ emitPaymentCompleted error:", e);
-  }
 };
 
 module.exports = {
@@ -221,7 +275,8 @@ module.exports = {
     emitRideCompleted,
     emitRideCancelled,
     emitRidePaid,
-    emitPaymentCompleted
+    emitPaymentCompleted,
+    emitDriverKycUpdate
 };
 
 // const { getIO } = require("../index");

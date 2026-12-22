@@ -5,6 +5,7 @@ const {
     body,
     validationResult
 } = require("express-validator");
+const crypto = require("crypto");
 const {
     emitRideAccepted,
     emitRideStarted,
@@ -13,6 +14,9 @@ const {
     emitDriverArrived
 } = require("../../sockets/RideSocket/ride.socket.js");
 const { generateOTP } = require("../../middleware/otp.js")
+const { sendOtpEmail } = require("../../services/email.service.js");
+const { calculateCommission } = require("../../services/pricing.service.js");
+
 
 const loginDriver = async (req, res) => {
     try {
@@ -67,6 +71,18 @@ const loginDriver = async (req, res) => {
                 message: Driver.message
             });
         }
+
+        const sessionToken = crypto.randomUUID();
+        const deviceLabel = String(req.headers["x-device-label"] || "").slice(0, 200) || null;
+
+        await pool.query(
+            `UPDATE public.drivers
+               SET session_token = $1,
+                   session_device = $2,
+                   session_updated_at = CURRENT_TIMESTAMP
+             WHERE id = $3`,
+            [sessionToken, deviceLabel, Driver.data.driver_id]
+        );
 
         // ✅ Fetch driver's vehicle and attach vehicle_id
         try {
@@ -133,7 +149,8 @@ const loginDriver = async (req, res) => {
                 role: "DRIVER",
                 Driver,
                 accessToken,
-                refreshToken
+                refreshToken,
+                sessionToken
             }
         });
 
@@ -383,6 +400,18 @@ const registerDriver = async (req, res) => {
             ]
         );
 
+        // ✅ NEW: Send OTP via email (fire-and-forget)
+        try {
+            await sendOtpEmail({
+                toEmail: email,
+                toName: full_name,
+                otpCode: otp,
+                purpose: "registration",
+            });
+        } catch (e) {
+            console.error("OTP email send error (non-blocking):", e?.message);
+        }
+
 
         // Registration Successful
         return res.status(201).json({
@@ -404,20 +433,112 @@ const registerDriver = async (req, res) => {
     }
 };
 
+// const updateDriverProfile = async (req, res) => {
+//     try {
+
+//         // Check Validation Errors
+//         const errors = validationResult(req);
+
+//         if (!errors.isEmpty()) {
+//             return res.status(400).json({
+//                 success: false,
+//                 errors: errors.array()
+//             });
+//         }
+
+//         // Driver ID from JWT
+//         const driverId = req.user.userId;
+
+//         const {
+//             full_name,
+//             email,
+//             phone,
+//             profile_image,
+//             license_number,
+//             aadhaar_number,
+//             pan_number
+//         } = req.body;
+
+//         // Execute Stored Procedure
+//         const result = await pool.query(
+//             `
+//             CALL public.update_driver_profile(
+//                 $1,  -- driver_id
+//                 $2,  -- full_name
+//                 $3,  -- email
+//                 $4,  -- phone
+//                 $5,  -- profile_image
+//                 $6,  -- license_number
+//                 $7,  -- aadhaar_number
+//                 $8,  -- pan_number
+//                 NULL
+//             )
+//             `,
+//             [
+//                 driverId,
+//                 full_name,
+//                 email,
+//                 phone,
+//                 profile_image || null,
+//                 license_number,
+//                 aadhaar_number || null,
+//                 pan_number || null
+//             ]
+//         );
+
+//         // Check Procedure Response
+//         if (
+//             !result.rows ||
+//             result.rows.length === 0
+//         ) {
+//             return res.status(400).json({
+//                 success: false,
+//                 message: "Unable to update driver profile"
+//             });
+//         }
+
+//         const response = result.rows[0].p_response;
+
+//         // Procedure Failed
+//         if (!response.success) {
+//             return res.status(400).json({
+//                 success: false,
+//                 message: response.message
+//             });
+//         }
+
+//         // Success
+//         return res.status(200).json({
+//             success: true,
+//             message: response.message,
+//             data: response.data
+//         });
+
+//     } catch (error) {
+
+//         console.error(
+//             "Update Driver Profile Error:",
+//             error
+//         );
+
+//         return res.status(500).json({
+//             success: false,
+//             message: "Internal Server Error"
+//         });
+
+//     }
+// };
+
 const updateDriverProfile = async (req, res) => {
     try {
-
-        // Check Validation Errors
         const errors = validationResult(req);
-
         if (!errors.isEmpty()) {
             return res.status(400).json({
                 success: false,
-                errors: errors.array()
+                errors: errors.array(),
             });
         }
 
-        // Driver ID from JWT
         const driverId = req.user.userId;
 
         const {
@@ -427,76 +548,92 @@ const updateDriverProfile = async (req, res) => {
             profile_image,
             license_number,
             aadhaar_number,
-            pan_number
+            pan_number,
+            address,
+            city,
+            gender,
+            dob,
         } = req.body;
 
-        // Execute Stored Procedure
+        // Validate DOB if provided
+        let dobValue = null;
+        if (dob && String(dob).trim()) {
+            const d = new Date(dob);
+            if (isNaN(d.getTime())) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid date of birth",
+                });
+            }
+            dobValue = d.toISOString().slice(0, 10); // YYYY-MM-DD
+        }
+
         const result = await pool.query(
-            `
-            CALL public.update_driver_profile(
-                $1,  -- driver_id
-                $2,  -- full_name
-                $3,  -- email
-                $4,  -- phone
-                $5,  -- profile_image
-                $6,  -- license_number
-                $7,  -- aadhaar_number
-                $8,  -- pan_number
-                NULL
-            )
-            `,
+            `UPDATE public.drivers
+                SET full_name       = $1,
+                    email           = $2,
+                    phone           = $3,
+                    profile_image   = $4,
+                    license_number  = $5,
+                    aadhaar_number  = $6,
+                    pan_number      = $7,
+                    address         = $8,
+                    city            = $9,
+                    gender          = $10,
+                    dob             = $11,
+                    updated_at      = CURRENT_TIMESTAMP
+              WHERE id = $12
+              RETURNING
+                    id, full_name, email, phone, profile_image,
+                    address, city, gender, dob,
+                    license_number, aadhaar_number, pan_number,
+                    is_online, is_available, is_blocked,
+                    rating, total_rides, verification_status`,
             [
-                driverId,
                 full_name,
                 email,
                 phone,
                 profile_image || null,
                 license_number,
                 aadhaar_number || null,
-                pan_number || null
+                pan_number || null,
+                address || null,
+                city || null,
+                gender || null,
+                dobValue,
+                driverId,
             ]
         );
 
-        // Check Procedure Response
-        if (
-            !result.rows ||
-            result.rows.length === 0
-        ) {
-            return res.status(400).json({
+        if (result.rows.length === 0) {
+            return res.status(404).json({
                 success: false,
-                message: "Unable to update driver profile"
+                message: "Driver not found",
             });
         }
 
-        const response = result.rows[0].p_response;
-
-        // Procedure Failed
-        if (!response.success) {
-            return res.status(400).json({
-                success: false,
-                message: response.message
-            });
-        }
-
-        // Success
         return res.status(200).json({
             success: true,
-            message: response.message,
-            data: response.data
+            message: "Driver profile updated",
+            data: result.rows[0],
         });
-
     } catch (error) {
+        console.error("Update Driver Profile Error:", error);
 
-        console.error(
-            "Update Driver Profile Error:",
-            error
-        );
+        // Handle unique constraint on email/phone
+        if (error.code === "23505") {
+            const field = error.constraint?.includes("email") ? "email" : "phone";
+            return res.status(409).json({
+                success: false,
+                message: `This ${field} is already in use`,
+                field,
+            });
+        }
 
         return res.status(500).json({
             success: false,
-            message: "Internal Server Error"
+            message: error.message,
         });
-
     }
 };
 
@@ -519,6 +656,8 @@ const acceptRide = async (req, res) => {
 
         // From JWT token
         const driver_id = req.user.userId;
+
+
 
         const result = await pool.query(`CALL public.accept_ride($1,$2,$3,NULL)`,
             [
@@ -555,6 +694,20 @@ const acceptRide = async (req, res) => {
                 vehicle_id
             }
         );
+
+        // ✅ NEW: notify other drivers that this ride was taken
+        try {
+            const { getIO } = require("../../sockets/index.js");
+            const io = getIO();
+            io.emit("ride_taken", {
+                rideId: Number(ride_id),
+                ride_id: Number(ride_id),
+                takenBy: Number(driver_id),
+            });
+            console.log(`📤 ride_taken broadcast for ride ${ride_id}`);
+        } catch (e) {
+            console.log("ride_taken emit error:", e.message);
+        }
 
         return res.status(200).json({
             success: true,
@@ -751,9 +904,9 @@ const startRide = async (req, res) => {
     }
 };
 
+
 // const completeRide = async (req, res) => {
 //     try {
-
 //         const errors = validationResult(req);
 
 //         if (!errors.isEmpty()) {
@@ -765,20 +918,15 @@ const startRide = async (req, res) => {
 
 //         const { ride_id } = req.body;
 
+//         // =====================================================
+//         // 1. Call SP to complete the ride
+//         // =====================================================
 //         const result = await pool.query(
-//             `
-//       CALL public.complete_ride(
-//         $1,
-//         NULL
-//       )
-//       `,
+//             `CALL public.complete_ride($1, NULL)`,
 //             [ride_id]
 //         );
 
-//         if (
-//             !result.rows ||
-//             result.rows.length === 0
-//         ) {
+//         if (!result.rows || result.rows.length === 0) {
 //             return res.status(400).json({
 //                 success: false,
 //                 message: "Unable to complete ride"
@@ -794,27 +942,114 @@ const startRide = async (req, res) => {
 //             });
 //         }
 
+//         // =====================================================
+//         // 2. ✅ If Wallet ride → debit now (inside this handler)
+//         // =====================================================
+//         const rideRes = await pool.query(
+//             `SELECT id, user_id, driver_id, final_amount, payment_method, payment_status
+//              FROM public.rides
+//              WHERE id = $1`,
+//             [ride_id]
+//         );
+
+//         const ride = rideRes.rows[0];
+
+//         if (ride && ride.payment_method === "Wallet" && ride.payment_status !== "PAID") {
+//             const client = await pool.connect();
+//             try {
+//                 await client.query("BEGIN");
+
+//                 // Lock user row
+//                 const userRes = await client.query(
+//                     `SELECT wallet_balance FROM public.users WHERE id = $1 FOR UPDATE`,
+//                     [ride.user_id]
+//                 );
+
+//                 const balance = Number(userRes.rows[0]?.wallet_balance || 0);
+//                 const fare = Number(ride.final_amount);
+
+//                 if (balance >= fare) {
+//                     const newBalance = balance - fare;
+
+//                     // Debit transaction
+//                     await client.query(
+//                         `INSERT INTO public.wallet_transactions
+//                            (user_id, type, amount, description, created_at)
+//                          VALUES ($1, 'DEBIT', $2, $3, CURRENT_TIMESTAMP)`,
+//                         [ride.user_id, fare, `Ride #${ride.id} payment`]
+//                     );
+
+//                     // Update balance
+//                     await client.query(
+//                         `UPDATE public.users SET wallet_balance = $1 WHERE id = $2`,
+//                         [newBalance, ride.user_id]
+//                     );
+
+//                     // Mark ride paid
+//                     await client.query(
+//                         `UPDATE public.rides
+//                          SET payment_status = 'PAID', updated_at = NOW()
+//                          WHERE id = $1`,
+//                         [ride.id]
+//                     );
+
+//                     // Log in payments table
+//                     await client.query(
+//                         `INSERT INTO public.payments
+//                            (ride_id, user_id, amount, currency,
+//                             payment_gateway, payment_method,
+//                             payment_status, paid_at, updated_at)
+//                          VALUES ($1, $2, $3, 'INR', NULL, 'WALLET', 'CAPTURED', NOW(), NOW())`,
+//                         [ride.id, ride.user_id, fare]
+//                     );
+
+//                     ride.payment_status = "PAID";
+//                     console.log(`✅ Wallet debited ₹${fare} for ride ${ride.id}`);
+//                 } else {
+//                     // Insufficient — leave PENDING
+//                     console.log(
+//                         `⚠️ Wallet insufficient for ride ${ride.id}: need ₹${fare}, have ₹${balance}`
+//                     );
+//                 }
+
+//                 await client.query("COMMIT");
+//             } catch (walletErr) {
+//                 await client.query("ROLLBACK").catch(() => { });
+//                 console.error("Wallet debit error:", walletErr);
+//                 // Don't fail the whole request — ride is completed
+//             } finally {
+//                 client.release();
+//             }
+//         }
+
+//         // =====================================================
+//         // 3. Emit ride_completed (as before) — with payment_status included
+//         // =====================================================
 //         emitRideCompleted(
 //             response.data.user_id,
-//             response.data
+//             {
+//                 ...response.data,
+//                 payment_status: ride?.payment_status || response.data.payment_status || "PENDING",
+//                 payment_method: ride?.payment_method || response.data.payment_method,
+//             }
 //         );
 
 //         return res.status(200).json({
 //             success: true,
 //             message: response.message,
-//             data: response.data
+//             data: {
+//                 ...response.data,
+//                 payment_status: ride?.payment_status || response.data.payment_status || "PENDING",
+//                 payment_method: ride?.payment_method || response.data.payment_method,
+//             },
 //         });
 
-
 //     } catch (error) {
-
 //         console.error(error);
-
 //         return res.status(500).json({
 //             success: false,
 //             message: error.message
 //         });
-
 //     }
 // };
 
@@ -856,10 +1091,10 @@ const completeRide = async (req, res) => {
         }
 
         // =====================================================
-        // 2. ✅ If Wallet ride → debit now (inside this handler)
+        // 2. ✅ Financial processing: Wallet debit/credit & Cash commission
         // =====================================================
         const rideRes = await pool.query(
-            `SELECT id, user_id, driver_id, final_amount, payment_method, payment_status
+            `SELECT id, user_id, driver_id, fare_amount, commission_amount, net_amount, final_amount, payment_method, payment_status
              FROM public.rides
              WHERE id = $1`,
             [ride_id]
@@ -867,72 +1102,165 @@ const completeRide = async (req, res) => {
 
         const ride = rideRes.rows[0];
 
-        if (ride && ride.payment_method === "Wallet" && ride.payment_status !== "PAID") {
-            const client = await pool.connect();
-            try {
-                await client.query("BEGIN");
+        if (ride) {
+            const finalAmount = Number(ride.final_amount || 0);
+            let commission = Number(ride.commission_amount || 0);
+            let netAmount = Number(ride.net_amount || 0);
 
-                // Lock user row
-                const userRes = await client.query(
-                    `SELECT wallet_balance FROM public.users WHERE id = $1 FOR UPDATE`,
-                    [ride.user_id]
-                );
-
-                const balance = Number(userRes.rows[0]?.wallet_balance || 0);
-                const fare = Number(ride.final_amount);
-
-                if (balance >= fare) {
-                    const newBalance = balance - fare;
-
-                    // Debit transaction
-                    await client.query(
-                        `INSERT INTO public.wallet_transactions
-                           (user_id, type, amount, description, created_at)
-                         VALUES ($1, 'DEBIT', $2, $3, CURRENT_TIMESTAMP)`,
-                        [ride.user_id, fare, `Ride #${ride.id} payment`]
-                    );
-
-                    // Update balance
-                    await client.query(
-                        `UPDATE public.users SET wallet_balance = $1 WHERE id = $2`,
-                        [newBalance, ride.user_id]
-                    );
-
-                    // Mark ride paid
-                    await client.query(
-                        `UPDATE public.rides
-                         SET payment_status = 'PAID', updated_at = NOW()
-                         WHERE id = $1`,
-                        [ride.id]
-                    );
-
-                    // Log in payments table
-                    await client.query(
-                        `INSERT INTO public.payments
-                           (ride_id, user_id, amount, currency,
-                            payment_gateway, payment_method,
-                            payment_status, paid_at, updated_at)
-                         VALUES ($1, $2, $3, 'INR', NULL, 'WALLET', 'CAPTURED', NOW(), NOW())`,
-                        [ride.id, ride.user_id, fare]
-                    );
-
-                    ride.payment_status = "PAID";
-                    console.log(`✅ Wallet debited ₹${fare} for ride ${ride.id}`);
-                } else {
-                    // Insufficient — leave PENDING
-                    console.log(
-                        `⚠️ Wallet insufficient for ride ${ride.id}: need ₹${fare}, have ₹${balance}`
-                    );
-                }
-
-                await client.query("COMMIT");
-            } catch (walletErr) {
-                await client.query("ROLLBACK").catch(() => { });
-                console.error("Wallet debit error:", walletErr);
-                // Don't fail the whole request — ride is completed
-            } finally {
-                client.release();
+            if (commission <= 0 || netAmount <= 0) {
+                commission = calculateCommission(finalAmount > 0 ? finalAmount : 50);
+                netAmount = Math.max(0, finalAmount - commission);
             }
+
+            // Case A: Wallet Payment (Customer debited final_amount, Driver credited net_amount)
+            if (ride.payment_method === "Wallet" && ride.payment_status !== "PAID") {
+                const client = await pool.connect();
+                try {
+                    await client.query("BEGIN");
+
+                    // Lock user row
+                    const userRes = await client.query(
+                        `SELECT wallet_balance FROM public.users WHERE id = $1 FOR UPDATE`,
+                        [ride.user_id]
+                    );
+
+                    const balance = Number(userRes.rows[0]?.wallet_balance || 0);
+
+                    if (balance >= finalAmount) {
+                        const newBalance = balance - finalAmount;
+
+                        // Debit user transaction
+                        await client.query(
+                            `INSERT INTO public.wallet_transactions
+                               (user_id, type, amount, description, created_at)
+                             VALUES ($1, 'DEBIT', $2, $3, CURRENT_TIMESTAMP)`,
+                            [ride.user_id, finalAmount, `Ride #${ride.id} payment`]
+                        );
+
+                        // Update user balance
+                        await client.query(
+                            `UPDATE public.users SET wallet_balance = $1 WHERE id = $2`,
+                            [newBalance, ride.user_id]
+                        );
+
+                        // Mark ride paid
+                        await client.query(
+                            `UPDATE public.rides
+                             SET payment_status = 'PAID', updated_at = NOW()
+                             WHERE id = $1`,
+                            [ride.id]
+                        );
+
+                        // Log in payments table
+                        await client.query(
+                            `INSERT INTO public.payments
+                               (ride_id, user_id, amount, currency,
+                                payment_gateway, payment_method,
+                                payment_status, paid_at, updated_at)
+                             VALUES ($1, $2, $3, 'INR', NULL, 'WALLET', 'CAPTURED', NOW(), NOW())`,
+                            [ride.id, ride.user_id, finalAmount]
+                        );
+
+                        ride.payment_status = "PAID";
+                        console.log(`✅ User wallet debited ₹${finalAmount} for ride #${ride.id}`);
+
+                        // Credit net earning to driver's wallet
+                        if (ride.driver_id && netAmount > 0) {
+                            const driverRes = await client.query(
+                                `SELECT wallet_balance FROM public.drivers WHERE id = $1 FOR UPDATE`,
+                                [ride.driver_id]
+                            );
+                            if (driverRes.rows.length > 0) {
+                                const driverBal = Number(driverRes.rows[0].wallet_balance || 0);
+                                const newDriverBal = driverBal + netAmount;
+                                await client.query(
+                                    `UPDATE public.drivers SET wallet_balance = $1, updated_at = NOW() WHERE id = $2`,
+                                    [newDriverBal, ride.driver_id]
+                                );
+                                await client.query(
+                                    `INSERT INTO public.driver_wallet_transactions
+                                       (driver_id, type, amount, balance_after, ride_id, description, created_at)
+                                     VALUES ($1, 'CREDIT', $2, $3, $4, $5, NOW())`,
+                                    [
+                                        ride.driver_id,
+                                        netAmount,
+                                        newDriverBal,
+                                        ride.id,
+                                        `Earnings for ride #${ride.id}`
+                                    ]
+                                ).catch((txErr) => console.warn("driver_wallet_transactions insert warning:", txErr.message));
+                                console.log(`✅ Driver ${ride.driver_id} credited ₹${netAmount} for ride #${ride.id}`);
+                            }
+                        }
+                    } else {
+                        console.log(
+                            `⚠️ Wallet insufficient for ride ${ride.id}: need ₹${finalAmount}, have ₹${balance}`
+                        );
+                    }
+
+                    await client.query("COMMIT");
+                } catch (walletErr) {
+                    await client.query("ROLLBACK").catch(() => { });
+                    console.error("Wallet debit/credit error:", walletErr);
+                } finally {
+                    client.release();
+                }
+            }
+
+            // Case B: Cash Payment (Customer pays cash in hand, Platform debits commission from driver wallet)
+            // else if (ride.payment_method === "Cash") {
+            //     const client = await pool.connect();
+            //     try {
+            //         await client.query("BEGIN");
+
+            //         const existingTx = await client.query(
+            //             `SELECT id FROM public.driver_wallet_transactions 
+            //              WHERE ride_id = $1 AND type = 'COMMISSION' LIMIT 1`,
+            //             [ride.id]
+            //         ).catch(() => ({ rows: [] }));
+
+            //         if (existingTx.rows.length === 0 && ride.driver_id && commission > 0) {
+            //             const driverRes = await client.query(
+            //                 `SELECT wallet_balance FROM public.drivers WHERE id = $1 FOR UPDATE`,
+            //                 [ride.driver_id]
+            //             );
+            //             if (driverRes.rows.length > 0) {
+            //                 const driverBal = Number(driverRes.rows[0].wallet_balance || 0);
+            //                 const newDriverBal = driverBal - commission;
+            //                 await client.query(
+            //                     `UPDATE public.drivers SET wallet_balance = $1, updated_at = NOW() WHERE id = $2`,
+            //                     [newDriverBal, ride.driver_id]
+            //                 );
+            //                 await client.query(
+            //                     `INSERT INTO public.driver_wallet_transactions
+            //                        (driver_id, type, amount, balance_after, ride_id, description, created_at)
+            //                      VALUES ($1, 'COMMISSION', $2, $3, $4, $5, NOW())`,
+            //                     [
+            //                         ride.driver_id,
+            //                         commission,
+            //                         newDriverBal,
+            //                         ride.id,
+            //                         `Platform commission for cash ride #${ride.id}`
+            //                     ]
+            //                 ).catch((txErr) => console.warn("driver_wallet_transactions insert warning:", txErr.message));
+            //                 console.log(`✅ Driver ${ride.driver_id} debited ₹${commission} commission for cash ride #${ride.id}`);
+            //             }
+            //         }
+
+            //         await client.query(
+            //             `UPDATE public.rides SET payment_status = 'PAID', updated_at = NOW() WHERE id = $1`,
+            //             [ride.id]
+            //         );
+            //         ride.payment_status = "PAID";
+
+            //         await client.query("COMMIT");
+            //     } catch (cashErr) {
+            //         await client.query("ROLLBACK").catch(() => { });
+            //         console.error("Cash ride commission debit error:", cashErr);
+            //     } finally {
+            //         client.release();
+            //     }
+            // }
         }
 
         // =====================================================
@@ -1155,6 +1483,20 @@ const verifyDriverOTP = async (req, res) => {
             });
         }
 
+        // ✅ NEW: session token for OTP-login path too
+        const sessionToken = crypto.randomUUID();
+        const deviceLabel = String(req.headers["x-device-label"] || "").slice(0, 200) || null;
+
+        await pool.query(
+            `UPDATE public.drivers
+               SET session_token = $1,
+                   session_device = $2,
+                   session_updated_at = CURRENT_TIMESTAMP
+             WHERE id = $3`,
+            [sessionToken, deviceLabel, response.data.driver_id]
+        );
+
+
         // // Access Token
         const accessToken = jwt.sign(
             {
@@ -1184,7 +1526,8 @@ const verifyDriverOTP = async (req, res) => {
                 role: "DRIVER",
                 response,
                 accessToken,
-                refreshToken
+                refreshToken,
+                sessionToken
             }
         });
 
@@ -1902,27 +2245,27 @@ const toggleOnline = async (req, res) => {
             }
 
             // 3. Bank
-            const bankCheck = await pool.query(
-                `SELECT id, verification_status FROM public.driver_bank_details
-         WHERE driver_id = $1 LIMIT 1`,
-                [driver_id]
-            );
+        //     const bankCheck = await pool.query(
+        //         `SELECT id, verification_status FROM public.driver_bank_details
+        //  WHERE driver_id = $1 LIMIT 1`,
+        //         [driver_id]
+        //     );
 
-            if (bankCheck.rows.length === 0) {
-                return res.status(400).json({
-                    success: false,
-                    message: "Please add your bank details before going online.",
-                    field: "bank",
-                });
-            }
+            // if (bankCheck.rows.length === 0) {
+            //     return res.status(400).json({
+            //         success: false,
+            //         message: "Please add your bank details before going online.",
+            //         field: "bank",
+            //     });
+            // }
 
-            if (bankCheck.rows[0].verification_status !== "APPROVED") {
-                return res.status(400).json({
-                    success: false,
-                    message: "Your bank details are pending verification.",
-                    field: "bank",
-                });
-            }
+            // if (bankCheck.rows[0].verification_status !== "APPROVED") {
+            //     return res.status(400).json({
+            //         success: false,
+            //         message: "Your bank details are pending verification.",
+            //         field: "bank",
+            //     });
+            // }
         }
 
         // ✅ All checks passed — proceed
@@ -1951,15 +2294,36 @@ const toggleOnline = async (req, res) => {
     }
 };
 
+// GET /driver/current_ride
+
 const getDriverStatus = async (req, res) => {
     try {
         const driver_id = req.user.userId;
 
         const result = await pool.query(
-            `SELECT id, full_name, is_online, is_available, is_blocked,
-              rating, total_rides, current_latitude, current_longitude
-       FROM public.drivers
-       WHERE id = $1`,
+            `SELECT
+                id,
+                full_name,
+                email,
+                phone,
+                profile_image,
+                address,
+                city,
+                gender,
+                dob,
+                license_number,
+                aadhaar_number,
+                pan_number,
+                is_online,
+                is_available,
+                is_blocked,
+                rating,
+                total_rides,
+                current_latitude,
+                current_longitude,
+                verification_status
+             FROM public.drivers
+             WHERE id = $1`,
             [driver_id]
         );
 
@@ -1969,12 +2333,11 @@ const getDriverStatus = async (req, res) => {
 
         return res.status(200).json({ success: true, data: result.rows[0] });
     } catch (error) {
-        console.error("Get Driver Status Error:", error);
+        console.error("Get Driver Status Error", error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };
 
-// GET /driver/current_ride
 const getCurrentRide = async (req, res) => {
     try {
         const driver_id = req.user.userId;
@@ -2135,7 +2498,7 @@ const markRidePaid = async (req, res) => {
 
         // 1. Verify ride belongs to this driver + is COMPLETED
         const rideRes = await pool.query(
-            `SELECT id, user_id, driver_id, ride_status, payment_status, final_amount, payment_method
+            `SELECT id, user_id, driver_id, ride_status, payment_status, final_amount, payment_method, commission_amount, net_amount
        FROM public.rides
        WHERE id = $1 AND driver_id = $2
        LIMIT 1`,
@@ -2163,6 +2526,53 @@ const markRidePaid = async (req, res) => {
                 success: false,
                 message: "This ride is already marked as paid",
             });
+        }
+
+        // Deduct platform commission from driver wallet for cash rides if not already deducted
+        const resolvedMethod = payment_method || ride.payment_method || "Cash";
+        if (resolvedMethod === "Cash") {
+            const finalAmount = Number(ride.final_amount || 0);
+            let commission = Number(ride.commission_amount || 0);
+            if (commission <= 0) {
+                commission = calculateCommission(finalAmount > 0 ? finalAmount : 50);
+            }
+
+            try {
+                const existingTx = await pool.query(
+                    `SELECT id FROM public.driver_wallet_transactions WHERE ride_id = $1 AND type = 'COMMISSION' LIMIT 1`,
+                    [id]
+                ).catch(() => ({ rows: [] }));
+
+                if (existingTx.rows.length === 0 && commission > 0) {
+                    const driverRes = await pool.query(
+                        `SELECT wallet_balance FROM public.drivers WHERE id = $1 FOR UPDATE`,
+                        [driver_id]
+                    );
+                    if (driverRes.rows.length > 0) {
+                        const curBal = Number(driverRes.rows[0].wallet_balance || 0);
+                        const newBal = curBal - commission;
+                        await pool.query(
+                            `UPDATE public.drivers SET wallet_balance = $1, updated_at = NOW() WHERE id = $2`,
+                            [newBal, driver_id]
+                        );
+                        await pool.query(
+                            `INSERT INTO public.driver_wallet_transactions
+                               (driver_id, type, amount, balance_after, ride_id, description, created_at)
+                             VALUES ($1, 'COMMISSION', $2, $3, $4, $5, NOW())`,
+                            [
+                                driver_id,
+                                commission,
+                                newBal,
+                                id,
+                                `Platform commission for cash ride #${id}`
+                            ]
+                        ).catch((txErr) => console.warn("driver_wallet_transactions insert warning:", txErr.message));
+                        console.log(`✅ Driver ${driver_id} debited ₹${commission} commission upon markRidePaid for ride #${id}`);
+                    }
+                }
+            } catch (err) {
+                console.error("Commission debit error in markRidePaid:", err.message);
+            }
         }
 
         // 2. Mark paid
@@ -2320,43 +2730,43 @@ const getDriverRides = async (req, res) => {
     }
 };
 
-const getDriverWallet = async (req, res) => {
-    try {
-        const driver_id = req.user.userId;
+// const getDriverWallet = async (req, res) => {
+//     try {
+//         const driver_id = req.user.userId;
 
-        const result = await pool.query(
-            `CALL public.get_driver_wallet($1, NULL)`,
-            [driver_id]
-        );
+//         const result = await pool.query(
+//             `CALL public.get_driver_wallet($1, NULL)`,
+//             [driver_id]
+//         );
 
-        if (!result.rows || result.rows.length === 0) {
-            return res.status(400).json({
-                success: false,
-                message: "Unable to fetch wallet",
-            });
-        }
+//         if (!result.rows || result.rows.length === 0) {
+//             return res.status(400).json({
+//                 success: false,
+//                 message: "Unable to fetch wallet",
+//             });
+//         }
 
-        const response = result.rows[0].p_response;
+//         const response = result.rows[0].p_response;
 
-        if (!response.success) {
-            return res.status(400).json({
-                success: false,
-                message: response.message,
-            });
-        }
+//         if (!response.success) {
+//             return res.status(400).json({
+//                 success: false,
+//                 message: response.message,
+//             });
+//         }
 
-        return res.status(200).json({
-            success: true,
-            data: response.data,
-        });
-    } catch (error) {
-        console.error("Get Driver Wallet Error:", error);
-        return res.status(500).json({
-            success: false,
-            message: error.message,
-        });
-    }
-};
+//         return res.status(200).json({
+//             success: true,
+//             data: response.data,
+//         });
+//     } catch (error) {
+//         console.error("Get Driver Wallet Error:", error);
+//         return res.status(500).json({
+//             success: false,
+//             message: error.message,
+//         });
+//     }
+// };
 
 const getDriverNotifications = async (req, res) => {
     try {
@@ -2556,7 +2966,8 @@ const getOnboardingStatus = async (req, res) => {
         const bankApproved = bankSubmitted && bank?.verification_status === "APPROVED";
 
         // ---------- OVERALL ----------
-        const canGoOnline = documentsApproved && vehicleApproved && bankApproved;
+        const canGoOnline = documentsApproved && vehicleApproved 
+        // && bankApproved;
 
         return res.status(200).json({
             success: true,
@@ -2680,7 +3091,134 @@ const getDriverRideById = async (req, res) => {
     }
 };
 
+const uploadDriverAvatar = async (req, res) => {
+    try {
+        const driverId = req.user?.userId;
+        if (!driverId) {
+            return res.status(401).json({ success: false, message: "Unauthorized" });
+        }
+        if (!req.file) {
+            return res.status(400).json({ success: false, message: "No file uploaded" });
+        }
+
+        const relativeUrl = `/uploads/profile/${req.file.filename}`;
+
+        const result = await pool.query(
+            `UPDATE public.drivers
+         SET profile_image = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2
+       RETURNING id, profile_image`,
+            [relativeUrl, driverId]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({ success: false, message: "Driver not found" });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Profile picture updated",
+            data: { profile_image: relativeUrl },
+        });
+    } catch (err) {
+        console.error("uploadDriverAvatar error:", err);
+        return res.status(500).json({ success: false, message: "Upload failed" });
+    }
+};
+
+const savePushToken = async (req, res) => {
+    try {
+        const driver_id = req.user.userId;
+        const { push_token } = req.body;
+        if (!push_token) {
+            return res.status(400).json({ success: false, message: "Push token required" });
+        }
+        await pool.query(
+            `UPDATE public.drivers SET push_token = $1, updated_at = NOW() WHERE id = $2`,
+            [push_token, driver_id]
+        );
+        return res.json({ success: true });
+    } catch (e) {
+        console.error("savePushToken error:", e);
+        return res.status(500).json({ success: false, message: e.message });
+    }
+};
+
+const getDriverWallet = async (req, res) => {
+    try {
+        const driver_id = req.user.userId;
+        const result = await pool.query(
+            `SELECT public.get_driver_wallet($1) AS resp`,
+            [driver_id]
+        );
+        const resp = result.rows[0].resp;
+        if (!resp.success) {
+            return res.status(404).json(resp);
+        }
+        return res.status(200).json(resp);
+    } catch (error) {
+        console.error("Get Driver Wallet Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const rechargeDriverWallet = async (req, res) => {
+    try {
+        const driver_id = req.user.userId;
+        const { amount } = req.body;
+
+        const numericAmount = Number(amount);
+        if (!Number.isFinite(numericAmount) || numericAmount <= 0 || numericAmount > 100000) {
+            return res.status(400).json({
+                success: false,
+                message: "Amount must be between 1 and 100000",
+            });
+        }
+
+        const result = await pool.query(
+            `SELECT public.credit_driver_wallet($1, $2, $3) AS resp`,
+            [driver_id, numericAmount, "Wallet recharge"]
+        );
+
+        const resp = result.rows[0].resp;
+        if (!resp.success) {
+            return res.status(400).json(resp);
+        }
+
+        return res.status(200).json(resp);
+    } catch (error) {
+        console.error("Recharge Driver Wallet Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const updateMuteStatus = async (req, res) => {
+    try {
+        const driverId = req.user.userId;
+        const { is_muted } = req.body;
+
+        if (typeof is_muted !== "boolean") {
+            return res.status(400).json({ success: false, message: "is_muted must be a boolean" });
+        }
+
+        await pool.query(
+            `UPDATE public.drivers 
+       SET is_phone_muted = $1, updated_at = NOW() 
+       WHERE id = $2`,
+            [is_muted, driverId]
+        );
+
+        return res.status(200).json({ success: true });
+    } catch (error) {
+        console.error("Update Mute Status Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+
 module.exports = {
+    updateMuteStatus,
+    uploadDriverAvatar,
     loginDriver,
     registerDriver,
     updateDriverProfile,
@@ -2711,5 +3249,7 @@ module.exports = {
     createDriverNotification,
     getOnboardingStatus,
     getPendingPayments,
-    getDriverRideById
+    getDriverRideById,
+    rechargeDriverWallet,
+    savePushToken
 };

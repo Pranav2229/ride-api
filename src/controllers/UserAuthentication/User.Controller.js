@@ -16,6 +16,9 @@ const { getNearbyDriversForSocket } = require("../../services/driver.service.js"
 const { emitRideToDrivers } = require("../../sockets/RideSocket/ride.socket.js")
 const { searchPlaces } = require("../../middleware/nominatim.service.js");
 const { getRoute } = require("../../middleware/osrm.service.js");
+const { sendOtpEmail } = require("../../services/email.service.js");
+const { reverseGeocode } = require("../../middleware/nominatim.service.js");
+const { estimateAllVehicleFares, calculateCommission } = require("../../services/pricing.service.js");
 
 // const loginUser = async (req, res) => {
 //   try {
@@ -184,6 +187,21 @@ const loginUser = async (req, res) => {
       });
     }
 
+    // ✅ NEW: generate a new session token and overwrite the old one.
+    // This immediately invalidates any previously logged-in device.
+    const sessionToken = crypto.randomUUID();          // Node 14.17+ has crypto.randomUUID
+    // If you're on an older Node, use: crypto.randomBytes(32).toString("hex")
+    const deviceLabel = String(req.headers["x-device-label"] || "").slice(0, 200) || null;
+
+    await pool.query(
+      `UPDATE public.users
+         SET session_token = $1,
+             session_device = $2,
+             session_updated_at = CURRENT_TIMESTAMP
+       WHERE id = $3`,
+      [sessionToken, deviceLabel, user.data.user_id]
+    );
+
     // Access Token
     const accessToken = jwt.sign(
       {
@@ -219,7 +237,8 @@ const loginUser = async (req, res) => {
       data: {
         user,
         accessToken,
-        refreshToken
+        refreshToken,
+        sessionToken
       }
     });
 
@@ -325,6 +344,17 @@ const registerUser = async (req, res) => {
       ]
     );
 
+    // ✅ NEW: Send OTP via email (fire-and-forget — don't block response)
+    try {
+      await sendOtpEmail({
+        toEmail: email,
+        toName: full_name,
+        otpCode: otp,
+        purpose: "registration",
+      });
+    } catch (e) {
+      console.error("OTP email send error (non-blocking):", e?.message);
+    }
 
     return res.status(201).json({
       success: true,
@@ -599,8 +629,18 @@ const createRide = async (req, res) => {
       tax_amount,
       final_amount,
 
-      payment_method
+      payment_method,
+      commission_amount,
+      net_amount
     } = req.body;
+
+    const calcCommission = Number(commission_amount) > 0
+      ? Number(commission_amount)
+      : calculateCommission(Number(fare_amount || final_amount || 0));
+
+    const calcNetAmount = Number(net_amount) > 0
+      ? Number(net_amount)
+      : Math.max(0, Number(final_amount || fare_amount || 0) - calcCommission);
 
     // ✅ NEW: Validate wallet balance BEFORE creating the ride
     if (payment_method === "Wallet") {
@@ -706,6 +746,24 @@ const createRide = async (req, res) => {
         success: false,
         message: response.message
       });
+    }
+
+    // Store Kohima BuddyRide commission & driver net amount
+    try {
+      await pool.query(
+        `UPDATE public.rides
+         SET commission_amount = $1,
+             net_amount = $2
+         WHERE ride_unique_id = $3`,
+        [calcCommission, calcNetAmount, ride_unique_id]
+      );
+    } catch (colErr) {
+      console.warn("Could not set commission_amount/net_amount on rides (ensure DB migration is applied):", colErr.message);
+    }
+
+    if (response.data) {
+      response.data.commission_amount = calcCommission;
+      response.data.net_amount = calcNetAmount;
     }
 
     const nearbyDrivers =
@@ -852,75 +910,159 @@ const getUserRides = async (req, res) => {
   }
 };
 
+// const verifyUserOTP = async (req, res) => {
+//   try {
+
+//     const errors = validationResult(req);
+
+//     if (!errors.isEmpty()) {
+//       return res.status(400).json({
+//         success: false,
+//         errors: errors.array()
+//       });
+//     }
+
+//     const { user_id, otp } = req.body;
+
+//     const result = await pool.query(
+//       `
+//             CALL public.verify_user_otp(
+//                 $1,
+//                 $2,
+//                 NULL
+//             )
+//             `,
+//       [
+//         user_id,
+//         otp
+//       ]
+//     );
+
+//     if (
+//       !result.rows ||
+//       result.rows.length === 0
+//     ) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Unable to verify OTP"
+//       });
+//     }
+//     const response = result.rows[0].p_response;
+
+//     if (!response.success) {
+//       return res.status(400).json({
+//         success: false,
+//         message: response.message
+//       });
+//     }
+
+//     const response_user = response.data
+
+
+//     // Access Token
+//     const accessToken = jwt.sign(
+//       {
+//         userId: response_user.user_id,
+//         fullname: response_user.full_name
+//       },
+//       process.env.JWT_ACCESS_SECRET,
+//       {
+//         expiresIn: "15m"
+//       }
+//     );
+//     // Refresh Token
+//     const refreshToken = jwt.sign(
+//       {
+//         userId: response_user.user_id
+//       },
+//       process.env.JWT_REFRESH_SECRET,
+//       {
+//         expiresIn: "7d"
+//       }
+//     );
+
+//     return res.status(200).json({
+//       success: true,
+//       message: response.message,
+//       role: "CUSTOMER",
+//       data: {
+//         response_user,
+//         accessToken,
+//         refreshToken
+//       }
+//     });
+
+//   } catch (error) {
+
+//     console.error(error);
+
+//     return res.status(500).json({
+//       success: false,
+//       message: "Internal Server Error"
+//     });
+//   }
+// };
+
 const verifyUserOTP = async (req, res) => {
   try {
-
     const errors = validationResult(req);
-
     if (!errors.isEmpty()) {
       return res.status(400).json({
         success: false,
-        errors: errors.array()
+        errors: errors.array(),
       });
     }
 
     const { user_id, otp } = req.body;
 
     const result = await pool.query(
-      `
-            CALL public.verify_user_otp(
-                $1,
-                $2,
-                NULL
-            )
-            `,
-      [
-        user_id,
-        otp
-      ]
+      `CALL public.verify_user_otp($1, $2, NULL)`,
+      [user_id, otp]
     );
 
-    if (
-      !result.rows ||
-      result.rows.length === 0
-    ) {
+    if (!result.rows || result.rows.length === 0) {
       return res.status(400).json({
         success: false,
-        message: "Unable to verify OTP"
+        message: "Unable to verify OTP",
       });
     }
-    const response = result.rows[0].p_response;
 
+    const response = result.rows[0].p_response;
     if (!response.success) {
       return res.status(400).json({
         success: false,
-        message: response.message
+        message: response.message,
       });
     }
 
-    const response_user = response.data
+    const response_user = response.data;
 
+    // ✅ NEW: generate session token + save to DB
+    const sessionToken = crypto.randomUUID();
+    const deviceLabel =
+      String(req.headers["x-device-label"] || "").slice(0, 200) || null;
+
+    await pool.query(
+      `UPDATE public.users
+         SET session_token = $1,
+             session_device = $2,
+             session_updated_at = CURRENT_TIMESTAMP
+       WHERE id = $3`,
+      [sessionToken, deviceLabel, response_user.user_id]
+    );
 
     // Access Token
     const accessToken = jwt.sign(
-      {
-        userId: response_user.user_id,
-        fullname: response_user.full_name
-      },
+      { userId: response_user.user_id, fullname: response_user.full_name },
       process.env.JWT_ACCESS_SECRET,
-      {
-        expiresIn: "15m"
-      }
+      { expiresIn: "15m" }
     );
+
     // Refresh Token
     const refreshToken = jwt.sign(
-      {
-        userId: response_user.user_id
-      },
+      { userId: response_user.user_id },
       process.env.JWT_REFRESH_SECRET,
-      {
-        expiresIn: "7d"
-      }
+      { expiresIn: "7d" }
     );
 
     return res.status(200).json({
@@ -930,17 +1072,15 @@ const verifyUserOTP = async (req, res) => {
       data: {
         response_user,
         accessToken,
-        refreshToken
-      }
+        refreshToken,
+        sessionToken,        // ✅ NEW
+      },
     });
-
   } catch (error) {
-
     console.error(error);
-
     return res.status(500).json({
       success: false,
-      message: "Internal Server Error"
+      message: "Internal Server Error",
     });
   }
 };
@@ -2076,37 +2216,65 @@ const estimateFares = async (req, res) => {
       });
     }
 
-    const { distance_km, duration_min, is_night, vehicle_type } = req.body;
+    const {
+      distance_km,
+      duration_min,
+      is_night,
+      vehicle_type,
+      pickup_address,
+      drop_address,
+      pickup_latitude,
+      pickup_longitude,
+      drop_latitude,
+      drop_longitude,
+    } = req.body;
 
-    const result = await pool.query(
-      `CALL public.estimate_fares($1, $2, $3, $4, NULL)`,
-      [
-        distance_km,
-        duration_min,
-        is_night === true,
-        vehicle_type || null,
-      ]
-    );
+    // Calculate fares using Kohima Checkpoint & Landmark system with fallback
+    const vehicles = estimateAllVehicleFares({
+      pickup_address,
+      drop_address,
+      pickup_latitude: pickup_latitude !== undefined ? Number(pickup_latitude) : null,
+      pickup_longitude: pickup_longitude !== undefined ? Number(pickup_longitude) : null,
+      drop_latitude: drop_latitude !== undefined ? Number(drop_latitude) : null,
+      drop_longitude: drop_longitude !== undefined ? Number(drop_longitude) : null,
+      distance_km: Number(distance_km) || 0,
+      duration_min: Number(duration_min) || 0,
+      is_night: is_night === true,
+      vehicle_type: vehicle_type || null,
+    });
 
-    if (!result.rows || result.rows.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Unable to estimate fares",
-      });
-    }
 
-    const response = result.rows[0].p_response;
+    // const result = await pool.query(
+    //   `CALL public.estimate_fares($1, $2, $3, $4, NULL)`,
+    //   [
+    //     distance_km,
+    //     duration_min,
+    //     is_night === true,
+    //     vehicle_type || null,
+    //   ]
+    // );
 
-    if (!response.success) {
-      return res.status(400).json({
-        success: false,
-        message: response.message,
-      });
-    }
+    // if (!result.rows || result.rows.length === 0) {
+    //   return res.status(400).json({
+    //     success: false,
+    //     message: "Unable to estimate fares",
+    //   });
+    // }
+
+    // const response = result.rows[0].p_response;
+
+    // if (!response.success) {
+    //   return res.status(400).json({
+    //     success: false,
+    //     message: response.message,
+    //   });
+    // }
 
     return res.status(200).json({
       success: true,
-      data: response.data,
+      data: {
+        vehicles,
+      },
     });
   } catch (error) {
     console.error("Estimate Fares Error:", error);
@@ -2138,10 +2306,13 @@ const getRideById = async (req, res) => {
          d.rating     AS driver_avg_rating,
          d.current_latitude  AS driver_current_lat,     -- ✅ from drivers
          d.current_longitude AS driver_current_lng,     -- ✅ from drivers
-         v.vehicle_type, v.vehicle_number, v.vehicle_model, v.vehicle_color
+         v.vehicle_type, v.vehicle_number, v.vehicle_model, v.vehicle_color,
+         dbd.upi_id   AS driver_upi_id 
        FROM public.rides r
        LEFT JOIN public.drivers  d ON d.id = r.driver_id
        LEFT JOIN public.vehicles v ON v.id = r.vehicle_id
+              LEFT JOIN public.driver_bank_details dbd ON dbd.driver_id = d.id  -- ✅ NEW
+
        WHERE r.id = $1 AND r.user_id = $2
        LIMIT 1`,
       [id, userId]
@@ -2163,6 +2334,7 @@ const getRideById = async (req, res) => {
         vehicle_number: r.vehicle_number,
         vehicle_model: r.vehicle_model,
         vehicle_color: r.vehicle_color,
+        upi_id: r.driver_upi_id, 
       }
       : null;
 
@@ -2281,7 +2453,6 @@ const rateRide = async (req, res) => {
 const getUnpaidRides = async (req, res) => {
   try {
     const userId = req.user.userId;
-
     const { rows } = await pool.query(
       `SELECT id, ride_unique_id, ride_status, payment_status, payment_method,
               final_amount, pickup_address, drop_address, ride_completed_at
@@ -2302,6 +2473,79 @@ const getUnpaidRides = async (req, res) => {
   } catch (e) {
     console.error("getUnpaidRides error:", e);
     return res.status(500).json({ success: false, message: e.message });
+  }
+};
+
+const uploadUserAvatar = async (req, res) => {
+  try {
+    const userId = req.user?.userId;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "Unauthorized" });
+    }
+    if (!req.file) {
+      return res.status(400).json({ success: false, message: "No file uploaded" });
+    }
+
+    // Relative path served by app.use("/uploads", static)
+    const relativeUrl = `/uploads/profile/${req.file.filename}`;
+
+    // Update DB
+    const result = await pool.query(
+      `UPDATE public.users
+         SET profile_image = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2
+       RETURNING id, profile_image`,
+      [relativeUrl, userId]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Profile picture updated",
+      data: { profile_image: relativeUrl },
+    });
+  } catch (err) {
+    console.error("uploadUserAvatar error:", err);
+    return res.status(500).json({ success: false, message: "Upload failed" });
+  }
+};
+
+const reverseGeocodeController = async (req, res) => {
+  try {
+    const { lat, lng } = req.query;
+
+    const latitude = parseFloat(String(lat));
+    const longitude = parseFloat(String(lng));
+
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+      return res.status(400).json({
+        success: false,
+        message: "lat and lng are required and must be numbers",
+      });
+    }
+
+    if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid coordinates",
+      });
+    }
+
+    const result = await reverseGeocode(latitude, longitude);
+
+    return res.status(200).json({
+      success: true,
+      data: result,
+    });
+  } catch (error) {
+    console.error("Reverse Geocode Controller Error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to reverse geocode",
+    });
   }
 };
 
@@ -2340,5 +2584,7 @@ module.exports = {
   estimateFares,
   rateRide,
   getRideById,
-  getUnpaidRides
+  getUnpaidRides,
+  uploadUserAvatar,
+  reverseGeocodeController
 };

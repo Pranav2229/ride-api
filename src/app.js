@@ -17,7 +17,7 @@ const app = express();
 
 // Middlewares
 app.use(cors({
-    origin: "*", // Allow multiple domains
+    origin: true, // Reflect request origin safely with credentials
     credentials: true,
     methods: "GET,HEAD,PUT,PATCH,POST,DELETE",
     allowedHeaders: "Content-Type, Authorization, x-session-token, Cache-Control, Pragma"
@@ -42,10 +42,6 @@ app.use(express.json()); // Body parsing
 app.use(compression()); // Response compression
 app.use(morgan("dev")); // Logging
 app.use(express.urlencoded({ extended: true }))
-app.use('/public', express.static(path.join(__dirname, 'public'), {
-    dotfiles: 'deny', // Prevents access to hidden files
-    extensions: ['html', 'css', 'js'], // Restrict file types
-}));
 app.use(cookieParser(process.env.COOKIE_SECRET, {
     httpOnly: true, // Prevents client-side JS access
     secure: process.env.NODE_ENV === 'production', // Only HTTPS in production

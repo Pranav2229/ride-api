@@ -47,7 +47,8 @@ const rebroadcastSearchingRides = async () => {
               pickup_address, pickup_latitude, pickup_longitude,
               drop_address, drop_latitude, drop_longitude,
               distance, estimated_time, fare_amount, discount_amount,
-              tax_amount, final_amount, payment_method, created_at
+              tax_amount, final_amount, commission_amount, net_amount,
+              payment_method, created_at
        FROM public.rides
        WHERE ride_status = 'SEARCHING'
          AND created_at > NOW() - INTERVAL '${RIDE_SEARCH_TIMEOUT_MIN} minutes'

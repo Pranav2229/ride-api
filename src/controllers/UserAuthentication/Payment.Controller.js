@@ -6,6 +6,7 @@ const {
     validationResult
 } = require("express-validator");
 const { emitPaymentCompleted } = require("../../sockets/RideSocket/ride.socket.js");
+const { calculateCommission } = require("../../services/pricing.service.js");
 
 const Razorpay = require("razorpay");
 const crypto = require("crypto");
@@ -130,16 +131,63 @@ const verifyPayment = async (req, res) => {
                 });
             }
 
-            // ✅ RETURNING the ride fields we need for the socket emit
+            // ✅ RETURNING the ride fields we need for driver wallet credit + socket emit
             const { rows: [r] } = await client.query(
                 `UPDATE rides
          SET payment_status='PAID', payment_id=$1, updated_at=NOW()
-         WHERE id=$2
-         RETURNING id, user_id, driver_id, final_amount, payment_method`,
-                [payment.id, payment.ride_id]
+         WHERE id=$2 AND user_id=$3
+         RETURNING id, user_id, driver_id, final_amount, commission_amount, net_amount, payment_method`,
+                [payment.id, payment.ride_id, userId]
             );
 
+            if (!r) {
+                await client.query("ROLLBACK");
+                return res.status(403).json({
+                    success: false,
+                    message: "Ride not found or does not belong to you",
+                });
+            }
+
             ride = r;
+
+            // Credit net earnings to driver wallet on online payment (skip cash rides)
+            if (ride.driver_id && String(ride.payment_method || "").toLowerCase() !== "cash") {
+                const existingCredit = await client.query(
+                    `SELECT id FROM public.driver_wallet_transactions
+                     WHERE ride_id = $1 AND driver_id = $2 AND type = 'CREDIT' LIMIT 1`,
+                    [ride.id, ride.driver_id]
+                ).catch(() => ({ rows: [] }));
+
+                const finalAmt = Number(ride.final_amount || 0);
+                let netAmount = Number(ride.net_amount || 0);
+                if (netAmount <= 0 && finalAmt > 0) {
+                    const comm = Number(ride.commission_amount || 0) > 0
+                        ? Number(ride.commission_amount)
+                        : calculateCommission(finalAmt);
+                    netAmount = Math.max(0, finalAmt - comm);
+                }
+
+                if (existingCredit.rows.length === 0 && netAmount > 0) {
+                    const driverRes = await client.query(
+                        `SELECT wallet_balance FROM public.drivers WHERE id = $1 FOR UPDATE`,
+                        [ride.driver_id]
+                    );
+                    if (driverRes.rows.length > 0) {
+                        const curBal = Number(driverRes.rows[0].wallet_balance || 0);
+                        const newBal = Number((curBal + netAmount).toFixed(2));
+                        await client.query(
+                            `UPDATE public.drivers SET wallet_balance = $1, updated_at = NOW() WHERE id = $2`,
+                            [newBal, ride.driver_id]
+                        );
+                        await client.query(
+                            `INSERT INTO public.driver_wallet_transactions
+                               (driver_id, type, amount, balance_after, ride_id, description, created_at)
+                             VALUES ($1, 'CREDIT', $2, $3, $4, $5, NOW())`,
+                            [ride.driver_id, netAmount, newBal, ride.id, `Online payment earnings for ride #${ride.id}`]
+                        ).catch((txErr) => console.warn("driver_wallet_transactions insert warning:", txErr.message));
+                    }
+                }
+            }
 
             await client.query("COMMIT");
         } catch (txErr) {

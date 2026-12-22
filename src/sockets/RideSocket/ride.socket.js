@@ -23,8 +23,9 @@ const expo = new Expo();
 // };
 
 
-const emitRideToDrivers = async (drivers, rideData) => {
+const emitRideToDrivers = async (drivers, rideData, options = {}) => {
     const io = getIO();
+    const isBoost = Boolean(options?.isBoost);
     let pushMessages = [];
 
     drivers.forEach(driver => {
@@ -32,7 +33,10 @@ const emitRideToDrivers = async (drivers, rideData) => {
         const socketId = onlineDrivers.get(Number(driver.driver_id));
         if (socketId) {
             io.to(socketId).emit("new_ride", rideData);
-            console.log(`✅ new_ride emitted to driver ${driver.driver_id}`);
+            if (isBoost) {
+                io.to(socketId).emit("ride_fare_updated", rideData);
+            }
+            console.log(`✅ ${isBoost ? "boosted new_ride" : "new_ride"} emitted to driver ${driver.driver_id}`);
         } else {
             console.log(`❌ No socketId for driver ${driver.driver_id}`);
         }
@@ -45,7 +49,7 @@ const emitRideToDrivers = async (drivers, rideData) => {
             pushMessages.push({
                 to: driver.push_token,
                 sound: isMuted ? null : 'ride_ringtone.mp3', // ✅ Now it respects silent mode
-                title: 'New Ride Request! 🚕',
+                title: isBoost ? 'Boosted Ride Request! 🔥' : 'New Ride Request! 🚕',
                 body: `Pickup: ${rideData.pickup_address} | Fare: ₹${rideData.final_amount}`,
                 priority: 'high',
                 channelId: isMuted ? 'ride-alerts-silent' : 'ride-alerts',

@@ -6,6 +6,7 @@ const {
 } = require("express-validator");
 const {
   loginDriver,
+  logoutDriver,
   registerDriver,
   updateDriverProfile,
   acceptRide,
@@ -14,6 +15,7 @@ const {
   updateDriverLocation,
   getDriverEarnings,
   verifyDriverOTP,
+  resendDriverOTP,
   uploadDriverDocument,
   getDriverDocumentStatus,
   upsertVehicleDetails,
@@ -39,7 +41,10 @@ const {
   savePushToken,
   getDriverWallet,
   rechargeDriverWallet,
-  updateMuteStatus
+  updateMuteStatus,
+  forgotDriverPassword,
+  verifyDriverResetOtp,
+  resetDriverPassword
 } = require('../../controllers/DriverAuthentication/Driver.Controller.js');
 const uploadDocument = require("../../middleware/uploadDocument.js")
 const authMiddleware = require("../../middleware/Auth.token.js");
@@ -108,6 +113,10 @@ router.post(
   ],
   registerDriver
 );
+
+router.post("/forgot_password", forgotDriverPassword);
+router.post("/verify_reset_otp", verifyDriverResetOtp);
+router.post("/reset_password", resetDriverPassword);
 
 // router.put(
 //   "/update_driver_profile",
@@ -327,6 +336,18 @@ router.post(
 );
 
 router.post(
+  "/resend_driver_otp",
+  [
+    body("driver_id")
+      .trim()
+      .notEmpty()
+      .isInt()
+      .withMessage("Driver ID must be a valid number")
+  ],
+  resendDriverOTP
+);
+
+router.post(
   "/upload_document",
   authMiddleware, verifyDriverSession,
   uploadDocument.single("file"),
@@ -511,6 +532,7 @@ router.post(
 );
 
 router.post("/save_push_token", authMiddleware, verifyDriverSession, savePushToken);
+router.post("/logout_driver", authMiddleware, verifyDriverSession, logoutDriver);
 
 router.post(
   "/payment/wallet/create-topup-order",

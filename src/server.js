@@ -13,7 +13,7 @@ initSocket(server);
 
 server.listen(
     5000,
-    "0.0.0.0",
+    "127.0.0.1",
     () => {
         console.log(
             "🚀 Server Running on 5000"

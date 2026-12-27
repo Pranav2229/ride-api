@@ -1,8 +1,13 @@
 const pool = require("../../middleware/db.connection.js");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const { emitRideCancelled, emitDriverKycUpdate } = require("../../sockets/RideSocket/ride.socket.js");
+const { emitRideCancelled, emitDriverKycUpdate, emitRidePaid, emitPaymentCompleted } = require("../../sockets/RideSocket/ride.socket.js");
 const { syncDriverOverallVerification } = require("../../utils/driverVerification.js");
+const {
+  getDriverRideCommissionBalance,
+  applyDriverWalletTransaction,
+  resolveRideCommissionAndNet,
+} = require("../../utils/ridePayment.js");
 
 const BASE_URL = (process.env.API_BASE_URL || "").replace(/\/+$/, "");
 
@@ -241,11 +246,13 @@ const getPaymentDisputes = async (req, res) => {
               r.payment_method, r.payment_status, r.payment_failure_reason, r.payment_failure_note,
               r.ride_completed_at, r.updated_at,
               u.id AS user_id, u.full_name AS customer_name, u.phone AS customer_phone,
+              u.is_blocked AS customer_blocked, COALESCE(u.wallet_balance, 0)::numeric(12,2) AS customer_wallet_balance,
               d.id AS driver_id, d.full_name AS driver_name, d.phone AS driver_phone
        FROM public.rides r
        LEFT JOIN public.users u ON u.id = r.user_id
        LEFT JOIN public.drivers d ON d.id = r.driver_id
        WHERE r.ride_status = 'COMPLETED'
+         AND UPPER(COALESCE(r.payment_status, '')) <> 'PAID'
          AND (UPPER(COALESCE(r.payment_status, '')) = 'FAILED'
               OR r.payment_failure_reason IS NOT NULL
               OR UPPER(COALESCE(r.payment_status, '')) = 'PENDING')
@@ -263,16 +270,21 @@ const resolveRidePaymentDispute = async (req, res) => {
     const rideId = Number(req.params.id);
     const adminId = req.user.adminId;
     const { resolution_note, payment_method } = req.body;
+    const adjustWallets = req.body.adjust_wallets !== false;
 
     if (!Number.isInteger(rideId) || rideId <= 0) {
       return res.status(400).json({ success: false, message: "Invalid ride ID" });
     }
 
     const client = await pool.connect();
+    let settledRide = null;
+    let settledMethod = "Cash";
     try {
       await client.query("BEGIN");
       const { rows } = await client.query(
-        `SELECT id, user_id, driver_id, final_amount, payment_method, payment_status
+        `SELECT id, ride_unique_id, user_id, driver_id, final_amount, commission_amount, net_amount,
+                payment_method, payment_status, pickup_address, drop_address,
+                pickup_latitude, pickup_longitude, drop_latitude, drop_longitude, distance, estimated_time
          FROM public.rides WHERE id = $1 FOR UPDATE`,
         [rideId]
       );
@@ -281,12 +293,89 @@ const resolveRidePaymentDispute = async (req, res) => {
         return res.status(404).json({ success: false, message: "Ride not found" });
       }
       const ride = rows[0];
+      if (String(ride.payment_status || "").toUpperCase() === "PAID") {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ success: false, message: "This ride is already marked as PAID" });
+      }
+
       const method = payment_method || ride.payment_method || "Cash";
+      settledMethod = method;
+      const isCashMethod = String(method).toLowerCase() === "cash";
+      const isWalletMethod = String(method).toLowerCase() === "wallet";
+
+      if (adjustWallets) {
+        const { finalAmount, commission, netAmount } = await resolveRideCommissionAndNet(client, ride);
+
+        if (isWalletMethod && ride.user_id && finalAmount > 0) {
+          const userRes = await client.query(
+            `SELECT wallet_balance FROM public.users WHERE id = $1 FOR UPDATE`,
+            [ride.user_id]
+          );
+          if (userRes.rows.length > 0) {
+            const custBal = Number(userRes.rows[0].wallet_balance || 0);
+            if (custBal < finalAmount) {
+              await client.query("ROLLBACK");
+              return res.status(400).json({
+                success: false,
+                message: `Customer wallet balance (₹${custBal.toFixed(2)}) is less than ₹${finalAmount.toFixed(2)}. Select another settlement method or uncheck automatic wallet adjustment.`,
+              });
+            }
+            const newCustBal = Number((custBal - finalAmount).toFixed(2));
+            await client.query(
+              `UPDATE public.users SET wallet_balance = $1 WHERE id = $2`,
+              [newCustBal, ride.user_id]
+            );
+            await client.query(
+              `INSERT INTO public.wallet_transactions (user_id, type, amount, description, created_at)
+               VALUES ($1, 'DEBIT', $2, $3, CURRENT_TIMESTAMP)`,
+              [ride.user_id, finalAmount, `Admin settled unpaid ride #${ride.id}`]
+            );
+          }
+        }
+
+        if (ride.driver_id && finalAmount > 0) {
+          const { netDebited } = await getDriverRideCommissionBalance(client, rideId, ride.driver_id);
+
+          if (isCashMethod) {
+            // Driver received cash directly -> ensure commission is debited once
+            if (netDebited <= 0 && commission > 0) {
+              await applyDriverWalletTransaction(client, {
+                driverId: ride.driver_id,
+                type: "COMMISSION",
+                amount: commission,
+                rideId,
+                description: `Admin settled cash ride #${rideId} commission`,
+              });
+            }
+          } else {
+            // Platform collected via UPI / Wallet / Admin -> ensure driver receives net earnings
+            const existingCredit = await client.query(
+              `SELECT id FROM public.driver_wallet_transactions
+               WHERE ride_id = $1 AND driver_id = $2 AND type = 'CREDIT'
+                 AND description NOT LIKE 'Commission refund for unpaid ride%'
+               LIMIT 1`,
+              [rideId, ride.driver_id]
+            ).catch(() => ({ rows: [] }));
+
+            const creditToGive = Math.round((netAmount + netDebited) * 100) / 100;
+            if (existingCredit.rows.length === 0 && creditToGive > 0) {
+              await applyDriverWalletTransaction(client, {
+                driverId: ride.driver_id,
+                type: "CREDIT",
+                amount: creditToGive,
+                rideId,
+                description: `Admin settled ride #${rideId} payout (${method})`,
+              });
+            }
+          }
+        }
+      }
 
       await client.query(
         `UPDATE public.rides
          SET payment_status = 'PAID',
              payment_method = $1,
+             payment_failure_reason = NULL,
              payment_failure_note = COALESCE($2, payment_failure_note),
              updated_at = NOW()
          WHERE id = $3`,
@@ -300,6 +389,7 @@ const resolveRidePaymentDispute = async (req, res) => {
         [ride.id, ride.user_id, ride.driver_id, ride.final_amount, method]
       );
 
+      settledRide = ride;
       await client.query("COMMIT");
     } catch (e) {
       await client.query("ROLLBACK");
@@ -308,9 +398,38 @@ const resolveRidePaymentDispute = async (req, res) => {
       client.release();
     }
 
+    if (settledRide) {
+      try {
+        emitPaymentCompleted(
+          settledRide.user_id,
+          settledRide.driver_id,
+          settledRide.id,
+          Number(settledRide.final_amount || 0),
+          settledMethod
+        );
+        if (settledRide.user_id) {
+          emitRidePaid(settledRide.user_id, {
+            ride_id: settledRide.id,
+            payment_status: "PAID",
+            final_amount: settledRide.final_amount,
+          }, "USER");
+        }
+        if (settledRide.driver_id) {
+          emitRidePaid(settledRide.driver_id, {
+            ride_id: settledRide.id,
+            payment_status: "PAID",
+            final_amount: settledRide.final_amount,
+          }, "DRIVER");
+        }
+      } catch (emitErr) {
+        console.warn("Dispute settle socket warning:", emitErr.message);
+      }
+    }
+
     await writeAuditLog(adminId, "RESOLVE_PAYMENT_DISPUTE", "RIDE", rideId, {
       resolution_note,
-      payment_method,
+      payment_method: settledMethod,
+      adjust_wallets: adjustWallets,
     });
 
     return res.status(200).json({ success: true, message: "Payment dispute marked as PAID" });
@@ -574,7 +693,7 @@ const getAdminRides = async (req, res) => {
            COUNT(*) FILTER (WHERE ride_status IN ('DRIVER_ASSIGNED','ARRIVED','STARTED'))::int AS ongoing,
            COUNT(*) FILTER (WHERE ride_status = 'COMPLETED')::int AS completed,
            COUNT(*) FILTER (WHERE ride_status = 'CANCELLED')::int AS cancelled,
-           COALESCE(SUM(CASE WHEN ride_status = 'COMPLETED' THEN final_amount ELSE 0 END), 0)::numeric(12,2) AS completed_revenue
+           COALESCE(SUM(CASE WHEN ride_status = 'COMPLETED' AND UPPER(COALESCE(payment_status, '')) = 'PAID' THEN final_amount ELSE 0 END), 0)::numeric(12,2) AS completed_revenue
          FROM public.rides`
       ),
     ]);
@@ -895,21 +1014,23 @@ const getAdminReports = async (req, res) => {
     const [summaryRes, monthlyRes, methodSplitRes, txRes] = await Promise.all([
       pool.query(
         `SELECT
-           COUNT(*)::int AS completed_rides,
-           COALESCE(SUM(final_amount), 0)::numeric(12,2) AS gross_revenue,
-           COALESCE(SUM(commission_amount), 0)::numeric(12,2) AS total_commission,
-           COALESCE(SUM(net_amount), 0)::numeric(12,2) AS total_driver_net,
-           COALESCE(SUM(tax_amount), 0)::numeric(12,2) AS total_tax,
-           COALESCE(SUM(discount_amount), 0)::numeric(12,2) AS total_discount
+           COUNT(*) FILTER (WHERE UPPER(COALESCE(r.payment_status, '')) = 'PAID')::int AS completed_rides,
+           COUNT(*) FILTER (WHERE UPPER(COALESCE(r.payment_status, '')) <> 'PAID')::int AS unpaid_rides,
+           COALESCE(SUM(CASE WHEN UPPER(COALESCE(r.payment_status, '')) <> 'PAID' THEN final_amount ELSE 0 END), 0)::numeric(12,2) AS unpaid_amount,
+           COALESCE(SUM(CASE WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID' THEN final_amount ELSE 0 END), 0)::numeric(12,2) AS gross_revenue,
+           COALESCE(SUM(CASE WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID' THEN commission_amount ELSE 0 END), 0)::numeric(12,2) AS total_commission,
+           COALESCE(SUM(CASE WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID' THEN net_amount ELSE 0 END), 0)::numeric(12,2) AS total_driver_net,
+           COALESCE(SUM(CASE WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID' THEN tax_amount ELSE 0 END), 0)::numeric(12,2) AS total_tax,
+           COALESCE(SUM(CASE WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID' THEN discount_amount ELSE 0 END), 0)::numeric(12,2) AS total_discount
          FROM public.rides r ${where}`,
         params
       ),
       pool.query(
         `SELECT TO_CHAR(DATE_TRUNC('month', created_at), 'Mon YY') AS month,
                 DATE_TRUNC('month', created_at) AS month_date,
-                COUNT(*)::int AS rides,
-                COALESCE(SUM(final_amount), 0)::numeric(12,2) AS revenue,
-                COALESCE(SUM(commission_amount), 0)::numeric(12,2) AS commission
+                COUNT(*) FILTER (WHERE UPPER(COALESCE(r.payment_status, '')) = 'PAID')::int AS rides,
+                COALESCE(SUM(CASE WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID' THEN final_amount ELSE 0 END), 0)::numeric(12,2) AS revenue,
+                COALESCE(SUM(CASE WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID' THEN commission_amount ELSE 0 END), 0)::numeric(12,2) AS commission
          FROM public.rides r ${where}
          GROUP BY 1, 2
          ORDER BY 2 ASC
@@ -918,10 +1039,11 @@ const getAdminReports = async (req, res) => {
       ),
       pool.query(
         `SELECT COALESCE(payment_method, 'Unknown') AS method,
-                COUNT(*)::int AS count,
-                COALESCE(SUM(final_amount), 0)::numeric(12,2) AS amount
+                COUNT(*) FILTER (WHERE UPPER(COALESCE(r.payment_status, '')) = 'PAID')::int AS count,
+                COALESCE(SUM(CASE WHEN UPPER(COALESCE(r.payment_status, '')) = 'PAID' THEN final_amount ELSE 0 END), 0)::numeric(12,2) AS amount
          FROM public.rides r ${where}
-         GROUP BY 1`,
+         GROUP BY 1
+         HAVING COUNT(*) FILTER (WHERE UPPER(COALESCE(r.payment_status, '')) = 'PAID') > 0`,
         params
       ),
       pool.query(
@@ -993,6 +1115,130 @@ const updateAdminFareRule = async (req, res) => {
     await writeAuditLog(adminId, "UPDATE_FARE_RULE", "FARE_RULE", id, rows[0]);
     return res.status(200).json({ success: true, message: "Fare rule updated", data: rows[0] });
   } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+const getAdminCommissionRules = async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, region_code, region_name, pricing_mode,
+              rate_percent, min_commission, max_commission, rounding_mode, is_active, updated_at
+       FROM public.commission_rules
+       ORDER BY id ASC`
+    );
+    return res.status(200).json({ success: true, data: rows });
+  } catch (err) {
+    // Graceful fallback if commission_rules table hasn't been created manually yet
+    if (err.code === "42P01") {
+      return res.status(200).json({
+        success: true,
+        needs_migration: true,
+        data: [
+          {
+            id: 1,
+            region_code: "KOHIMA",
+            region_name: "Kohima (Nagaland Checkpoints)",
+            pricing_mode: "KOHIMA_CHECKPOINT",
+            rate_percent: 15,
+            min_commission: 7,
+            max_commission: 15,
+            rounding_mode: "FLOOR",
+            is_active: true,
+            _readonly_fallback: true,
+          },
+          {
+            id: 2,
+            region_code: "DEFAULT",
+            region_name: "Outside Nagaland (Distance Pricing)",
+            pricing_mode: "DISTANCE_FALLBACK",
+            rate_percent: 15,
+            min_commission: 0,
+            max_commission: null,
+            rounding_mode: "ROUND",
+            is_active: true,
+            _readonly_fallback: true,
+          },
+        ],
+      });
+    }
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+const updateAdminCommissionRule = async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const adminId = req.user.adminId;
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid commission rule ID" });
+    }
+
+    const {
+      rate_percent,
+      min_commission,
+      max_commission,
+      rounding_mode,
+      is_active,
+    } = req.body;
+
+    const rate = rate_percent !== undefined && rate_percent !== "" ? Number(rate_percent) : null;
+    if (rate !== null && (!Number.isFinite(rate) || rate < 0 || rate > 100)) {
+      return res.status(400).json({ success: false, message: "rate_percent must be between 0 and 100" });
+    }
+
+    const minComm =
+      min_commission !== undefined && min_commission !== "" ? Number(min_commission) : null;
+    if (minComm !== null && (!Number.isFinite(minComm) || minComm < 0)) {
+      return res.status(400).json({ success: false, message: "min_commission must be >= 0" });
+    }
+
+    const hasMaxField = Object.prototype.hasOwnProperty.call(req.body, "max_commission");
+    const maxComm =
+      max_commission === null || max_commission === "" || max_commission === undefined
+        ? null
+        : Number(max_commission);
+    if (maxComm !== null && (!Number.isFinite(maxComm) || maxComm < 0)) {
+      return res.status(400).json({ success: false, message: "max_commission must be >= 0 or empty" });
+    }
+
+    const normalizedRounding = rounding_mode
+      ? String(rounding_mode).trim().toUpperCase()
+      : null;
+    if (normalizedRounding && !["FLOOR", "ROUND", "CEIL"].includes(normalizedRounding)) {
+      return res.status(400).json({ success: false, message: "rounding_mode must be FLOOR, ROUND, or CEIL" });
+    }
+
+    const { rows } = await pool.query(
+      `UPDATE public.commission_rules
+       SET rate_percent = COALESCE($1, rate_percent),
+           min_commission = COALESCE($2, min_commission),
+           max_commission = CASE WHEN $3::boolean THEN $4::numeric ELSE max_commission END,
+           rounding_mode = COALESCE($5, rounding_mode),
+           is_active = COALESCE($6, is_active),
+           updated_at = NOW()
+       WHERE id = $7
+       RETURNING *`,
+      [rate, minComm, hasMaxField, maxComm, normalizedRounding, is_active, id]
+    );
+
+    if (rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Commission rule not found" });
+    }
+
+    await writeAuditLog(adminId, "UPDATE_COMMISSION_RULE", "COMMISSION_RULE", id, rows[0]);
+    return res.status(200).json({
+      success: true,
+      message: "Commission rule updated",
+      data: rows[0],
+    });
+  } catch (err) {
+    if (err.code === "42P01") {
+      return res.status(400).json({
+        success: false,
+        message: "commission_rules table does not exist yet. Please run the database migration SQL first.",
+      });
+    }
     return res.status(500).json({ success: false, message: err.message });
   }
 };
@@ -1115,6 +1361,8 @@ module.exports = {
   getAdminReports,
   getAdminFareRules,
   updateAdminFareRule,
+  getAdminCommissionRules,
+  updateAdminCommissionRule,
   getAdminOffers,
   createAdminOffer,
   toggleAdminOffer,

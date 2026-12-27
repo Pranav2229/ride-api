@@ -5,6 +5,7 @@ const jwt = require("jsonwebtoken");
 const { validationResult } = require("express-validator");
 const { emitDriverKycUpdate } = require("../../sockets/RideSocket/ride.socket.js");
 const { syncDriverOverallVerification } = require("../../utils/driverVerification.js");
+const { UNPAID_RIDE_SQL_CONDITION } = require("../../utils/ridePayment.js");
 
 const BASE_URL = process.env.API_BASE_URL
 
@@ -115,8 +116,8 @@ async function enrichTodayKpis(todayObj) {
   try {
     const { rows } = await pool.query(
       `SELECT COUNT(*)::int AS completed_today,
-              COALESCE(SUM(final_amount), 0)::numeric(12,2) AS ride_revenue_today,
-              COALESCE(SUM(commission_amount), 0)::numeric(12,2) AS commission_today
+              COALESCE(SUM(CASE WHEN UPPER(COALESCE(payment_status, '')) = 'PAID' THEN final_amount ELSE 0 END), 0)::numeric(12,2) AS ride_revenue_today,
+              COALESCE(SUM(CASE WHEN UPPER(COALESCE(payment_status, '')) = 'PAID' THEN commission_amount ELSE 0 END), 0)::numeric(12,2) AS commission_today
        FROM public.rides
        WHERE UPPER(COALESCE(ride_status, '')) = 'COMPLETED'
          AND COALESCE(ride_completed_at, created_at)::date = CURRENT_DATE`
@@ -132,6 +133,58 @@ async function enrichTodayKpis(todayObj) {
   return base;
 }
 
+async function enrichAlertsWithLiveDisputes(alertsData, allowRevenue) {
+  if (!alertsData || !allowRevenue) return alertsData;
+  try {
+    const { rows } = await pool.query(
+      `SELECT COUNT(*)::int AS count,
+              COALESCE(SUM(final_amount), 0)::numeric(12,2) AS amount
+       FROM public.rides
+       WHERE ride_status = 'COMPLETED'
+         AND UPPER(COALESCE(payment_status, '')) <> 'PAID'
+         AND (
+           UPPER(COALESCE(payment_status, '')) IN ('FAILED', 'PENDING')
+           OR payment_failure_reason IS NOT NULL
+         )`
+    );
+    const count = Number(rows[0]?.count || 0);
+    return {
+      ...alertsData,
+      payment_disputes: {
+        ...(alertsData.payment_disputes || {}),
+        count,
+        amount: Number(rows[0]?.amount || 0),
+        severity: count > 0 ? "danger" : "info",
+        label: count > 0 ? `${count} unpaid or disputed ride(s)` : "No unpaid disputes",
+      },
+    };
+  } catch (err) {
+    console.warn("enrichAlertsWithLiveDisputes warning:", err.message);
+    return alertsData;
+  }
+}
+
+const isSuperAdminRequest = (req) =>
+  String(req.user?.role || "").trim().toUpperCase() === "SUPER_ADMIN";
+
+const sanitizeTodayForRole = (todayObj, allowRevenue) => {
+  if (!todayObj || allowRevenue) return todayObj;
+  const { revenue, revenue_change_pct, commission, ...rest } = todayObj;
+  return rest;
+};
+
+const sanitizeChartsForRole = (chartsData, allowRevenue) => {
+  if (!chartsData || allowRevenue) return chartsData;
+  const { revenue, ...rest } = chartsData;
+  return { ...rest, revenue: [] };
+};
+
+const sanitizeAlertsForRole = (alertsData, allowRevenue) => {
+  if (!alertsData || allowRevenue) return alertsData;
+  const { payment_disputes, pending_payouts, ...rest } = alertsData;
+  return rest;
+};
+
 const getDashboardKpis = async (req, res) => {
   try {
     const result = await pool.query(`CALL public.admin_dashboard_kpis(NULL)`);
@@ -146,12 +199,13 @@ const getDashboardKpis = async (req, res) => {
       return res.status(400).json({ success: false, message: response.message });
     }
 
-    const today = await enrichTodayKpis(response.today);
+    const allowRevenue = isSuperAdminRequest(req);
+    const todayRaw = allowRevenue ? await enrichTodayKpis(response.today) : response.today;
 
     return res.status(200).json({
       success: true,
       data: {
-        today,
+        today: sanitizeTodayForRole(todayRaw, allowRevenue),
         live: response.live,
       },
     });
@@ -175,9 +229,15 @@ const getDashboardAlerts = async (req, res) => {
       return res.status(400).json({ success: false, message: response.message });
     }
 
+    const allowRevenue = isSuperAdminRequest(req);
+    const alertData = await enrichAlertsWithLiveDisputes(
+      sanitizeAlertsForRole(response.data, allowRevenue),
+      allowRevenue
+    );
+
     return res.status(200).json({
       success: true,
-      data: response.data,
+      data: alertData,
     });
   } catch (error) {
     console.error("Dashboard Alerts Error:", error);
@@ -206,7 +266,7 @@ const getDashboardCharts = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      data: response.data,
+      data: sanitizeChartsForRole(response.data, isSuperAdminRequest(req)),
     });
   } catch (error) {
     console.error("Dashboard Charts Error:", error);
@@ -281,14 +341,26 @@ const getDashboardOverview = async (req, res) => {
     const live = liveResult.rows[0]?.p_response;
     const cancels = cancelsResult.rows[0]?.p_response;
 
-    const today = kpis?.success ? await enrichTodayKpis(kpis.today) : null;
+    const allowRevenue = isSuperAdminRequest(req);
+    const [todayRaw, alertData] = await Promise.all([
+      kpis?.success
+        ? allowRevenue
+          ? enrichTodayKpis(kpis.today)
+          : Promise.resolve(kpis.today)
+        : Promise.resolve(null),
+      alerts?.success
+        ? enrichAlertsWithLiveDisputes(sanitizeAlertsForRole(alerts.data, allowRevenue), allowRevenue)
+        : Promise.resolve(null),
+    ]);
 
     return res.status(200).json({
       success: true,
       data: {
-        kpis: kpis?.success ? { today, live: kpis.live } : null,
-        alerts: alerts?.success ? alerts.data : null,
-        charts: charts?.success ? charts.data : null,
+        kpis: kpis?.success
+          ? { today: sanitizeTodayForRole(todayRaw, allowRevenue), live: kpis.live }
+          : null,
+        alerts: alertData,
+        charts: charts?.success ? sanitizeChartsForRole(charts.data, allowRevenue) : null,
         live_rides: live?.success ? live.data : [],
         cancellations: cancels?.success ? cancels.data : [],
       },
@@ -728,7 +800,52 @@ const getCustomers = async (req, res) => {
       return res.status(400).json({ success: false, message: response?.message || "Failed" });
     }
 
-    return res.status(200).json({ success: true, data: response.data });
+    const customers = Array.isArray(response.data) ? response.data : [];
+    const userIds = customers
+      .map((c) => Number(c.user_id || c.id))
+      .filter((id) => Number.isInteger(id) && id > 0);
+
+    let unpaidMap = new Map();
+    if (userIds.length > 0) {
+      try {
+        const unpaidRes = await pool.query(
+          `SELECT user_id,
+                  COUNT(*)::int AS unpaid_rides_count,
+                  COALESCE(SUM(final_amount), 0)::numeric(12,2) AS unpaid_amount
+           FROM public.rides
+           WHERE user_id = ANY($1::int[])
+             AND ride_status = 'COMPLETED'
+             AND ${UNPAID_RIDE_SQL_CONDITION}
+           GROUP BY user_id`,
+          [userIds]
+        );
+        unpaidMap = new Map(
+          unpaidRes.rows.map((r) => [
+            Number(r.user_id),
+            {
+              unpaid_rides_count: Number(r.unpaid_rides_count || 0),
+              unpaid_amount: Number(r.unpaid_amount || 0),
+            },
+          ])
+        );
+      } catch (e) {
+        console.warn("Customer unpaid stats enrichment warning:", e.message);
+      }
+    }
+
+    const enriched = customers.map((c) => {
+      const stats = unpaidMap.get(Number(c.user_id || c.id)) || {
+        unpaid_rides_count: 0,
+        unpaid_amount: 0,
+      };
+      return {
+        ...c,
+        unpaid_rides_count: stats.unpaid_rides_count,
+        unpaid_amount: stats.unpaid_amount,
+      };
+    });
+
+    return res.status(200).json({ success: true, data: enriched });
   } catch (error) {
     console.error("getCustomers error:", error);
     return res.status(500).json({ success: false, message: error.message });

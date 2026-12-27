@@ -23,7 +23,11 @@ const verifyDriverSession = async (req, res, next) => {
     );
 
     if (rows.length === 0) {
-      return res.status(401).json({ success: false, message: "Driver not found" });
+      return res.status(401).json({
+        success: false,
+        code: "ACCOUNT_NOT_FOUND",
+        message: "Driver not found",
+      });
     }
 
     if (rows[0].session_token !== sessionToken) {

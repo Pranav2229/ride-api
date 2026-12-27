@@ -11,12 +11,20 @@ const {
     emitRideStarted,
     emitRideCompleted,
     emitDriverLocation,
-    emitDriverArrived
+    emitDriverArrived,
+    emitRidePaid,
+    emitPaymentCompleted,
+    emitPaymentIssueReported
 } = require("../../sockets/RideSocket/ride.socket.js");
 const { generateOTP } = require("../../middleware/otp.js")
 const { sendOtpEmail } = require("../../services/email.service.js");
-const { calculateCommission } = require("../../services/pricing.service.js");
+const { calculateCommissionFromDb, detectPricingMode } = require("../../services/pricing.service.js");
 const { createPasswordResetHandlers } = require("../../utils/passwordReset.js");
+const {
+    getDriverRideCommissionBalance,
+    applyDriverWalletTransaction,
+    resolveRideCommissionAndNet,
+} = require("../../utils/ridePayment.js");
 
 const {
     forgotPassword: forgotDriverPassword,
@@ -1101,7 +1109,10 @@ const completeRide = async (req, res) => {
         // 2. ✅ Financial processing: Wallet debit/credit & Cash commission
         // =====================================================
         const rideRes = await pool.query(
-            `SELECT id, user_id, driver_id, fare_amount, commission_amount, net_amount, final_amount, payment_method, payment_status
+            `SELECT id, user_id, driver_id, pickup_address, drop_address,
+                    pickup_latitude, pickup_longitude, drop_latitude, drop_longitude,
+                    distance, estimated_time,
+                    fare_amount, commission_amount, net_amount, final_amount, payment_method, payment_status
              FROM public.rides
              WHERE id = $1`,
             [ride_id]
@@ -1115,8 +1126,9 @@ const completeRide = async (req, res) => {
             let netAmount = Number(ride.net_amount || 0);
 
             if (commission <= 0 || netAmount <= 0) {
-                commission = calculateCommission(finalAmount > 0 ? finalAmount : 50);
-                netAmount = Math.max(0, finalAmount - commission);
+                const mode = detectPricingMode(ride);
+                commission = await calculateCommissionFromDb(pool, finalAmount > 0 ? finalAmount : 50, mode);
+                netAmount = Math.max(0, Number((finalAmount - commission).toFixed(2)));
             }
 
             // Case A: Wallet Payment (Customer debited final_amount, Driver credited net_amount)
@@ -2515,7 +2527,9 @@ const markRidePaid = async (req, res) => {
 
         // 1. Verify ride belongs to this driver + is COMPLETED
         const rideRes = await pool.query(
-            `SELECT id, user_id, driver_id, ride_status, payment_status, final_amount, payment_method, commission_amount, net_amount
+            `SELECT id, user_id, driver_id, ride_status, payment_status, final_amount, payment_method,
+                    commission_amount, net_amount, pickup_address, drop_address,
+                    pickup_latitude, pickup_longitude, drop_latitude, drop_longitude, distance, estimated_time
        FROM public.rides
        WHERE id = $1 AND driver_id = $2
        LIMIT 1`,
@@ -2545,46 +2559,30 @@ const markRidePaid = async (req, res) => {
             });
         }
 
-        // Deduct platform commission from driver wallet for cash rides if not already deducted
+        // Deduct platform commission from driver wallet for cash rides if not already debited (or re-debit if previously refunded)
         const resolvedMethod = payment_method || ride.payment_method || "Cash";
-        if (resolvedMethod === "Cash") {
-            const finalAmount = Number(ride.final_amount || 0);
-            let commission = Number(ride.commission_amount || 0);
-            if (commission <= 0) {
-                commission = calculateCommission(finalAmount > 0 ? finalAmount : 50);
-            }
-
+        if (String(resolvedMethod).toLowerCase() === "cash") {
+            const { commission } = await resolveRideCommissionAndNet(pool, ride);
             try {
-                const existingTx = await pool.query(
-                    `SELECT id FROM public.driver_wallet_transactions WHERE ride_id = $1 AND type = 'COMMISSION' LIMIT 1`,
-                    [id]
-                ).catch(() => ({ rows: [] }));
-
-                if (existingTx.rows.length === 0 && commission > 0) {
-                    const driverRes = await pool.query(
-                        `SELECT wallet_balance FROM public.drivers WHERE id = $1 FOR UPDATE`,
-                        [driver_id]
-                    );
-                    if (driverRes.rows.length > 0) {
-                        const curBal = Number(driverRes.rows[0].wallet_balance || 0);
-                        const newBal = curBal - commission;
-                        await pool.query(
-                            `UPDATE public.drivers SET wallet_balance = $1, updated_at = NOW() WHERE id = $2`,
-                            [newBal, driver_id]
-                        );
-                        await pool.query(
-                            `INSERT INTO public.driver_wallet_transactions
-                               (driver_id, type, amount, balance_after, ride_id, description, created_at)
-                             VALUES ($1, 'COMMISSION', $2, $3, $4, $5, NOW())`,
-                            [
-                                driver_id,
-                                commission,
-                                newBal,
-                                id,
-                                `Platform commission for cash ride #${id}`
-                            ]
-                        ).catch((txErr) => console.warn("driver_wallet_transactions insert warning:", txErr.message));
+                const { netDebited } = await getDriverRideCommissionBalance(pool, id, driver_id);
+                if (netDebited <= 0 && commission > 0) {
+                    const client = await pool.connect();
+                    try {
+                        await client.query("BEGIN");
+                        await applyDriverWalletTransaction(client, {
+                            driverId: driver_id,
+                            type: "COMMISSION",
+                            amount: commission,
+                            rideId: Number(id),
+                            description: `Platform commission for cash ride #${id}`,
+                        });
+                        await client.query("COMMIT");
                         console.log(`✅ Driver ${driver_id} debited ₹${commission} commission upon markRidePaid for ride #${id}`);
+                    } catch (txErr) {
+                        await client.query("ROLLBACK").catch(() => { });
+                        console.error("Commission debit tx error in markRidePaid:", txErr.message);
+                    } finally {
+                        client.release();
                     }
                 }
             } catch (err) {
@@ -2592,12 +2590,13 @@ const markRidePaid = async (req, res) => {
             }
         }
 
-        // 2. Mark paid
+        // 2. Mark paid & clear any payment failure flag
         const updateRes = await pool.query(
             `UPDATE public.rides
        SET
          payment_status = 'PAID',
          payment_method = COALESCE($1, payment_method),
+         payment_failure_reason = NULL,
          updated_at = CURRENT_TIMESTAMP
        WHERE id = $2
        RETURNING id, ride_status, payment_status, payment_method, final_amount`,
@@ -2606,14 +2605,18 @@ const markRidePaid = async (req, res) => {
 
         // 3. Notify customer via socket
         try {
-            const { emitRidePaid } = require("../../sockets/RideSocket/ride.socket.js");
-
-            // emit to customer (userId)
             emitRidePaid(ride.user_id, {
                 ride_id: Number(id),
                 payment_status: "PAID",
                 final_amount: ride.final_amount,
             }, "USER");
+            emitPaymentCompleted(
+                ride.user_id,
+                driver_id,
+                Number(id),
+                Number(ride.final_amount || 0),
+                resolvedMethod
+            );
         } catch (emitErr) {
             console.log("Emit ride_paid error:", emitErr.message);
         }
@@ -2652,7 +2655,7 @@ const reportPaymentIssue = async (req, res) => {
 
         // Verify ride belongs to driver + completed
         const rideRes = await pool.query(
-            `SELECT id, user_id, driver_id, ride_status, payment_status, final_amount
+            `SELECT id, ride_unique_id, user_id, driver_id, ride_status, payment_status, final_amount
        FROM public.rides
        WHERE id = $1 AND driver_id = $2
        LIMIT 1`,
@@ -2682,26 +2685,73 @@ const reportPaymentIssue = async (req, res) => {
             });
         }
 
-        // Update payment status to FAILED with reason
-        const updateRes = await pool.query(
-            `UPDATE public.rides
-       SET
-         payment_status = 'FAILED',
-         payment_failure_reason = $1,
-         payment_failure_note = $2,
-         updated_at = CURRENT_TIMESTAMP
-       WHERE id = $3
-       RETURNING id, ride_status, payment_status, final_amount`,
-            [reason, note || null, id]
-        );
+        const client = await pool.connect();
+        let updatedRide = null;
+        let commissionRefunded = 0;
 
-        // Optional: notify admin via a notification row or socket
-        // Optional: emit to customer (rare) — skip for now
+        try {
+            await client.query("BEGIN");
+
+            const updateRes = await client.query(
+                `UPDATE public.rides
+           SET
+             payment_status = 'FAILED',
+             payment_failure_reason = $1,
+             payment_failure_note = $2,
+             updated_at = CURRENT_TIMESTAMP
+           WHERE id = $3
+           RETURNING id, ride_unique_id, ride_status, payment_status, payment_failure_reason, payment_failure_note, final_amount`,
+                [reason, note || null, id]
+            );
+            updatedRide = updateRes.rows[0];
+
+            // Refund any upfront platform commission already debited for this unpaid ride
+            const { netDebited } = await getDriverRideCommissionBalance(client, Number(id), driver_id);
+            if (netDebited > 0) {
+                const refundResult = await applyDriverWalletTransaction(client, {
+                    driverId: driver_id,
+                    type: "CREDIT",
+                    amount: netDebited,
+                    rideId: Number(id),
+                    description: `Commission refund for unpaid ride #${id} (${reason})`,
+                });
+                if (refundResult) {
+                    commissionRefunded = refundResult.amount;
+                }
+            }
+
+            await client.query("COMMIT");
+        } catch (txErr) {
+            await client.query("ROLLBACK").catch(() => { });
+            throw txErr;
+        } finally {
+            client.release();
+        }
+
+        // Notify customer live if they are on the RideCompleted screen
+        try {
+            emitPaymentIssueReported(ride.user_id, {
+                ride_id: Number(id),
+                ride_unique_id: ride.ride_unique_id,
+                payment_status: "FAILED",
+                payment_failure_reason: reason,
+                payment_failure_note: note || null,
+                final_amount: Number(ride.final_amount || 0),
+            });
+        } catch (emitErr) {
+            console.log("Emit payment_issue_reported error:", emitErr.message);
+        }
 
         return res.status(200).json({
             success: true,
-            message: "Payment issue reported",
-            data: updateRes.rows[0],
+            message:
+                commissionRefunded > 0
+                    ? `Payment issue reported and ₹${commissionRefunded.toFixed(2)} commission refunded to your wallet.`
+                    : "Payment issue reported",
+            data: {
+                ...updatedRide,
+                commission_refunded: commissionRefunded,
+            },
         });
     } catch (error) {
         console.error("Report Payment Issue Error:", error);
@@ -3046,6 +3096,8 @@ const getPendingPayments = async (req, res) => {
          r.final_amount,
          r.payment_method,
          r.payment_status,
+         r.payment_failure_reason,
+         r.payment_failure_note,
          r.ride_completed_at,
          r.created_at,
          u.full_name AS customer_name,
@@ -3054,12 +3106,38 @@ const getPendingPayments = async (req, res) => {
        LEFT JOIN public.users u ON u.id = r.user_id
        WHERE r.driver_id = $1
          AND r.ride_status = 'COMPLETED'
-         AND r.payment_status = 'PENDING'
+         AND r.payment_status IN ('PENDING', 'FAILED')
        ORDER BY r.ride_completed_at DESC NULLS LAST, r.created_at DESC`,
             [driver_id]
         );
 
-        const total = result.rows.reduce(
+        const formatRow = (r) => ({
+            ride_id: r.ride_id,
+            ride_unique_id: r.ride_unique_id,
+            pickup_address: r.pickup_address,
+            drop_address: r.drop_address,
+            distance: r.distance,
+            final_amount: Number(r.final_amount || 0),
+            payment_method: r.payment_method,
+            payment_status: r.payment_status,
+            payment_failure_reason: r.payment_failure_reason || null,
+            payment_failure_note: r.payment_failure_note || null,
+            completed_at: r.ride_completed_at,
+            created_at: r.created_at,
+            customer: {
+                full_name: r.customer_name,
+                phone: r.customer_phone,
+            },
+        });
+
+        const pendingRows = result.rows.filter((r) => r.payment_status === "PENDING");
+        const reportedRows = result.rows.filter((r) => r.payment_status === "FAILED");
+
+        const totalPending = pendingRows.reduce(
+            (sum, r) => sum + Number(r.final_amount || 0),
+            0
+        );
+        const totalReported = reportedRows.reduce(
             (sum, r) => sum + Number(r.final_amount || 0),
             0
         );
@@ -3067,24 +3145,12 @@ const getPendingPayments = async (req, res) => {
         return res.status(200).json({
             success: true,
             data: {
-                count: result.rows.length,
-                total_pending: Math.round(total * 100) / 100,
-                rides: result.rows.map((r) => ({
-                    ride_id: r.ride_id,
-                    ride_unique_id: r.ride_unique_id,
-                    pickup_address: r.pickup_address,
-                    drop_address: r.drop_address,
-                    distance: r.distance,
-                    final_amount: Number(r.final_amount || 0),
-                    payment_method: r.payment_method,
-                    payment_status: r.payment_status,
-                    completed_at: r.ride_completed_at,
-                    created_at: r.created_at,
-                    customer: {
-                        full_name: r.customer_name,
-                        phone: r.customer_phone,
-                    },
-                })),
+                count: pendingRows.length,
+                total_pending: Math.round(totalPending * 100) / 100,
+                rides: pendingRows.map(formatRow),
+                reported_count: reportedRows.length,
+                total_reported: Math.round(totalReported * 100) / 100,
+                reported_rides: reportedRows.map(formatRow),
             },
         });
     } catch (error) {
@@ -3103,11 +3169,28 @@ const getDriverRideById = async (req, res) => {
         }
 
         const { rows: [ride] } = await pool.query(
-            `SELECT id, user_id, driver_id, ride_status,
-              payment_method, payment_status, final_amount
-       FROM rides
-       WHERE id = $1 AND driver_id = $2
-       LIMIT 1`,
+            `SELECT r.id, r.user_id, r.driver_id, r.ride_unique_id, r.ride_status,
+                    r.pickup_address, r.pickup_latitude, r.pickup_longitude,
+                    r.drop_address, r.drop_latitude, r.drop_longitude,
+                    r.distance, r.estimated_time,
+                    r.fare_amount, r.discount_amount, r.tax_amount, r.final_amount,
+                    r.commission_amount, r.net_amount,
+                    r.payment_method, r.payment_status, r.created_at
+             FROM public.rides r
+             WHERE r.id = $1
+               AND (
+                 r.driver_id = $2
+                 OR (
+                   r.ride_status = 'SEARCHING'
+                   AND EXISTS (
+                     SELECT 1 FROM public.drivers d
+                     WHERE d.id = $2
+                       AND d.verification_status = 'APPROVED'
+                       AND d.is_blocked = false
+                   )
+                 )
+               )
+             LIMIT 1`,
             [id, driverId]
         );
 

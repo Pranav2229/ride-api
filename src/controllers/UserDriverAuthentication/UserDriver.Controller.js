@@ -123,7 +123,7 @@ const cancelRide = async (req, res) => {
 
 const refreshToken = async (req, res) => {
   try {
-    const { refreshToken } = req.body;
+    const { refreshToken, userType } = req.body;
 
     if (!refreshToken) {
       return res.status(401).json({
@@ -136,7 +136,38 @@ const refreshToken = async (req, res) => {
       process.env.JWT_REFRESH_SECRET
     );
 
+    // Ensure the account still exists in PostgreSQL before minting a new accessToken
+    let accountExists = false;
+    if (userType === "driver") {
+      const r = await pool.query(
+        `SELECT id, session_token FROM public.drivers WHERE id = $1 LIMIT 1`,
+        [decoded.userId]
+      );
+      accountExists = r.rows.length > 0 && r.rows[0].session_token !== null;
+    } else if (userType === "customer") {
+      const r = await pool.query(
+        `SELECT id, session_token FROM public.users WHERE id = $1 LIMIT 1`,
+        [decoded.userId]
+      );
+      accountExists = r.rows.length > 0 && r.rows[0].session_token !== null;
+    } else {
+      const r = await pool.query(
+        `SELECT id FROM public.users WHERE id = $1
+         UNION ALL
+         SELECT id FROM public.drivers WHERE id = $1
+         LIMIT 1`,
+        [decoded.userId]
+      );
+      accountExists = r.rows.length > 0;
+    }
 
+    if (!accountExists) {
+      return res.status(401).json({
+        success: false,
+        code: "ACCOUNT_NOT_FOUND",
+        message: "Account not found or session expired"
+      });
+    }
 
     const accessToken = jwt.sign(
       {

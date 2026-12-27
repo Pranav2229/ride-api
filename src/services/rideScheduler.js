@@ -65,7 +65,7 @@ const rebroadcastSearchingRides = async () => {
         console.log(
           `🔄 Re-broadcasting ride ${ride.id} to ${drivers.length} drivers`
         );
-        emitRideToDrivers(drivers, ride);
+        emitRideToDrivers(drivers, ride, { isRebroadcast: true });
       }
     }
   } catch (error) {

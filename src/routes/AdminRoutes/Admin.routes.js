@@ -40,6 +40,8 @@ const {
     getAdminReports,
     getAdminFareRules,
     updateAdminFareRule,
+    getAdminCommissionRules,
+    updateAdminCommissionRule,
     getAdminOffers,
     createAdminOffer,
     toggleAdminOffer,
@@ -112,9 +114,11 @@ router.post("/vehicles/:id/verify", adminAuth, verifyAdminVehicle);
 // Revenue & Reports (SUPER_ADMIN only)
 router.get("/reports", adminAuth, requireSuperAdmin, getAdminReports);
 
-// Fare Rules & Offers (SUPER_ADMIN only)
+// Fare Rules, Commission Rules & Offers (SUPER_ADMIN only)
 router.get("/fare-rules", adminAuth, requireSuperAdmin, getAdminFareRules);
 router.put("/fare-rules/:id", adminAuth, requireSuperAdmin, updateAdminFareRule);
+router.get("/commission-rules", adminAuth, requireSuperAdmin, getAdminCommissionRules);
+router.put("/commission-rules/:id", adminAuth, requireSuperAdmin, updateAdminCommissionRule);
 router.get("/offers", adminAuth, requireSuperAdmin, getAdminOffers);
 router.post("/offers", adminAuth, requireSuperAdmin, createAdminOffer);
 router.post("/offers/:id/toggle", adminAuth, requireSuperAdmin, toggleAdminOffer);

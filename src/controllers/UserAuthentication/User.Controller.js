@@ -19,6 +19,13 @@ const { getRoute } = require("../../middleware/osrm.service.js");
 const { sendOtpEmail } = require("../../services/email.service.js");
 const { reverseGeocode } = require("../../middleware/nominatim.service.js");
 const { estimateAllVehicleFares, calculateCommission } = require("../../services/pricing.service.js");
+const { createPasswordResetHandlers } = require("../../utils/passwordReset.js");
+
+const {
+  forgotPassword: forgotUserPassword,
+  verifyResetOtp: verifyUserResetOtp,
+  resetPassword: resetUserPassword,
+} = createPasswordResetHandlers("USER");
 
 // const loginUser = async (req, res) => {
 //   try {
@@ -634,13 +641,28 @@ const createRide = async (req, res) => {
       net_amount
     } = req.body;
 
+    const numericFare = Number(fare_amount || 0);
+    const numericDiscount = Math.max(0, Number(discount_amount || 0));
+    const numericTax = Math.max(0, Number(tax_amount || 0));
+    const numericFinal = Number(final_amount || 0);
+
+    if (!Number.isFinite(numericFare) || numericFare <= 0 || !Number.isFinite(numericFinal) || numericFinal <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid fare amount" });
+    }
+    if (numericDiscount > numericFare) {
+      return res.status(400).json({ success: false, message: "Discount cannot exceed fare amount" });
+    }
+    if (numericFinal < Math.max(1, numericFare - numericDiscount - 1)) {
+      return res.status(400).json({ success: false, message: "Invalid final fare calculation" });
+    }
+
     const calcCommission = Number(commission_amount) > 0
       ? Number(commission_amount)
-      : calculateCommission(Number(fare_amount || final_amount || 0));
+      : calculateCommission(numericFare || numericFinal);
 
     const calcNetAmount = Number(net_amount) > 0
       ? Number(net_amount)
-      : Math.max(0, Number(final_amount || fare_amount || 0) - calcCommission);
+      : Math.max(0, numericFinal - calcCommission);
 
     // ✅ NEW: Validate wallet balance BEFORE creating the ride
     if (payment_method === "Wallet") {
@@ -1178,6 +1200,13 @@ const getWallet = async (req, res) => {
 };
 
 const addMoneyToWallet = async (req, res) => {
+  if (process.env.NODE_ENV === "production") {
+    return res.status(403).json({
+      success: false,
+      message: "Direct wallet top-up is disabled in production. Use Razorpay checkout.",
+    });
+  }
+
   const client = await pool.connect();
 
   try {
@@ -2549,7 +2578,151 @@ const reverseGeocodeController = async (req, res) => {
   }
 };
 
+const boostRideFare = async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({
+        success: false,
+        errors: errors.array(),
+        message: errors.array()[0]?.msg || "Invalid extra amount",
+      });
+    }
+
+    const userId = req.user.userId;
+    const rideId = Number(req.params.id);
+    const extra = Math.round(Number(req.body.extra_amount) * 100) / 100;
+
+    if (!Number.isFinite(rideId) || rideId <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid ride ID" });
+    }
+    if (!Number.isFinite(extra) || extra < 1 || extra > 5000) {
+      return res.status(400).json({
+        success: false,
+        message: "Extra amount must be between ₹1 and ₹5,000",
+      });
+    }
+
+    const rideRes = await pool.query(
+      `SELECT id, user_id, ride_unique_id, ride_status,
+              pickup_address, pickup_latitude, pickup_longitude,
+              drop_address, drop_latitude, drop_longitude,
+              distance, estimated_time,
+              fare_amount, discount_amount, tax_amount, final_amount,
+              commission_amount, net_amount, payment_method, created_at
+       FROM public.rides
+       WHERE id = $1 AND user_id = $2
+       LIMIT 1`,
+      [rideId, userId]
+    );
+
+    if (rideRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Ride not found" });
+    }
+
+    const ride = rideRes.rows[0];
+
+    if (ride.ride_status !== "SEARCHING") {
+      return res.status(400).json({
+        success: false,
+        message: "Extra fare can only be added while searching for a driver.",
+      });
+    }
+
+    const currentFare = Number(ride.fare_amount || ride.final_amount || 0);
+    const currentFinal = Number(ride.final_amount || 0);
+
+    const newFareAmount = Number((currentFare + extra).toFixed(2));
+    const newFinalAmount = Number((currentFinal + extra).toFixed(2));
+
+    // Recalculate commission using the current platform formula
+    const newCommission = calculateCommission(newFareAmount);
+    const newNetAmount = Math.max(0, Number((newFareAmount - newCommission).toFixed(2)));
+
+    // Validate wallet balance if customer is paying via Wallet
+    if (ride.payment_method === "Wallet") {
+      const walletRes = await pool.query(
+        `SELECT wallet_balance FROM public.users WHERE id = $1 LIMIT 1`,
+        [userId]
+      );
+      const balance = Number(walletRes.rows[0]?.wallet_balance || 0);
+      if (balance < newFinalAmount) {
+        return res.status(400).json({
+          success: false,
+          field: "wallet_balance",
+          message: `Insufficient wallet balance for boosted fare. Need ₹${newFinalAmount.toFixed(2)}, have ₹${balance.toFixed(2)}.`,
+          required: newFinalAmount,
+          available: balance,
+        });
+      }
+    }
+
+    const updateRes = await pool.query(
+      `UPDATE public.rides
+       SET fare_amount = $1,
+           final_amount = $2,
+           commission_amount = $3,
+           net_amount = $4,
+           updated_at = NOW()
+       WHERE id = $5 AND user_id = $6 AND ride_status = 'SEARCHING'
+       RETURNING id, user_id, ride_unique_id, ride_status,
+                 pickup_address, pickup_latitude, pickup_longitude,
+                 drop_address, drop_latitude, drop_longitude,
+                 distance, estimated_time,
+                 fare_amount, discount_amount, tax_amount, final_amount,
+                 commission_amount, net_amount, payment_method, created_at`,
+      [newFareAmount, newFinalAmount, newCommission, newNetAmount, rideId, userId]
+    );
+
+    if (updateRes.rows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Ride is no longer searching for a driver.",
+      });
+    }
+
+    const updatedRide = updateRes.rows[0];
+
+    // Immediately notify nearby drivers with the boosted fare
+    try {
+      const nearbyDrivers = await getNearbyDriversForSocket(
+        updatedRide.pickup_latitude,
+        updatedRide.pickup_longitude
+      );
+      if (nearbyDrivers.length > 0) {
+        emitRideToDrivers(
+          nearbyDrivers,
+          {
+            ...updatedRide,
+            fare_boosted: true,
+            boost_added: extra,
+          },
+          { isBoost: true }
+        );
+      }
+    } catch (broadcastErr) {
+      console.warn("Boost fare broadcast warning:", broadcastErr.message);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Added ₹${extra} extra. New fare is ₹${newFinalAmount}.`,
+      data: {
+        ...updatedRide,
+        extra_added: extra,
+      },
+    });
+  } catch (error) {
+    console.error("Boost Ride Fare Error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to boost ride fare",
+    });
+  }
+};
+
 module.exports = {
+  boostRideFare,
   searchPlacesController,
   getRouteController,
   loginUser,
@@ -2586,5 +2759,8 @@ module.exports = {
   getRideById,
   getUnpaidRides,
   uploadUserAvatar,
-  reverseGeocodeController
+  reverseGeocodeController,
+  forgotUserPassword,
+  verifyUserResetOtp,
+  resetUserPassword,
 };

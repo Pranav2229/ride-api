@@ -69,38 +69,33 @@ const initSocket = (server) => {
         //     }
         // );
         socket.on("driver_online", (driverId) => {
-            const id = Number(driverId);
+            const authedId = Number(socket.user?.userId);
+            const id = Number(driverId ?? authedId);
+            if (!Number.isInteger(id) || id <= 0) return;
+            if (Number.isInteger(authedId) && authedId > 0 && id !== authedId) return;
             onlineDrivers.set(id, socket.id);
-            socket.join(`driver:${id}`);                    // ← ADD THIS LINE
+            socket.join(`driver:${id}`);
             console.log(`🚗 Driver Online: ${id} → room driver:${id}`);
         });
 
 
         socket.on("driver_offline", (driverId) => {
-            onlineDrivers.delete(Number(driverId));
-            console.log("🚗 Driver Offline:", driverId);
+            const authedId = Number(socket.user?.userId);
+            const id = Number(driverId ?? authedId);
+            if (!Number.isInteger(id) || id <= 0) return;
+            if (Number.isInteger(authedId) && authedId > 0 && id !== authedId) return;
+            onlineDrivers.delete(id);
+            socket.leave(`driver:${id}`);
+            console.log("🚗 Driver Offline:", id);
         });
 
-        // USER ONLINE
-        // socket.on(
-        //     "user_online",
-        //     (userId) => {
-
-        //         onlineUsers.set(
-        //             Number(userId),
-        //             socket.id
-        //         );
-
-        //         console.log(
-        //             "🙋 User Online:",
-        //             userId
-        //         );
-        //     }
-        // );
         socket.on("user_online", (userId) => {
-            const id = Number(userId);
+            const authedId = Number(socket.user?.userId);
+            const id = Number(userId ?? authedId);
+            if (!Number.isInteger(id) || id <= 0) return;
+            if (Number.isInteger(authedId) && authedId > 0 && id !== authedId) return;
             onlineUsers.set(id, socket.id);
-            socket.join(`user:${id}`);                      // ← ADD THIS LINE
+            socket.join(`user:${id}`);
             console.log(`🙋 User Online: ${id} → room user:${id}`);
         });
 

@@ -12,6 +12,7 @@ const {
   registerUser,
   verifyUserOTP,
   getActiveRide,
+  boostRideFare,
   getWallet,
   addMoneyToWallet,
   getNotifications,
@@ -35,7 +36,10 @@ const {
   getRideById,
   getUnpaidRides,
   uploadUserAvatar,
-  reverseGeocodeController
+  reverseGeocodeController,
+  forgotUserPassword,
+  verifyUserResetOtp,
+  resetUserPassword
 } = require('../../controllers/UserAuthentication/User.Controller.js');
 const authMiddleware = require("../../middleware/Auth.token.js");
 const uploadProfile = require("../../middleware/uploadProfile");
@@ -117,6 +121,10 @@ router.post(
   ],
   registerUser
 );
+
+router.post("/forgot_password", forgotUserPassword);
+router.post("/verify_reset_otp", verifyUserResetOtp);
+router.post("/reset_password", resetUserPassword);
 
 router.put(
   "/update_user_profile",
@@ -332,6 +340,19 @@ router.post(
 );
 
 router.get("/rides/:id", authMiddleware, verifySession, getRideById);
+router.post(
+  "/rides/:id/boost_fare",
+  authMiddleware,
+  verifySession,
+  [
+    body("extra_amount")
+      .notEmpty()
+      .withMessage("Extra amount is required")
+      .isFloat({ min: 1, max: 5000 })
+      .withMessage("Extra amount must be between 1 and 5000"),
+  ],
+  boostRideFare
+);
 router.post(
   "/rides/:id/rate",
   authMiddleware, verifySession,

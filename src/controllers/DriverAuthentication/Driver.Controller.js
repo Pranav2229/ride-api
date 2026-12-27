@@ -16,6 +16,13 @@ const {
 const { generateOTP } = require("../../middleware/otp.js")
 const { sendOtpEmail } = require("../../services/email.service.js");
 const { calculateCommission } = require("../../services/pricing.service.js");
+const { createPasswordResetHandlers } = require("../../utils/passwordReset.js");
+
+const {
+    forgotPassword: forgotDriverPassword,
+    verifyResetOtp: verifyDriverResetOtp,
+    resetPassword: resetDriverPassword,
+} = createPasswordResetHandlers("DRIVER");
 
 
 const loginDriver = async (req, res) => {
@@ -1763,7 +1770,8 @@ const getDriverDocumentStatus = async (req, res) => {
         vehicle_rc,
         vehicle_fitness_certificate,
         taxi_permit,
-        verification_status
+        verification_status,
+        rejection_reason
       FROM public.driver_documents
       WHERE driver_id = $1
     `;
@@ -1798,6 +1806,8 @@ const getDriverDocumentStatus = async (req, res) => {
                     optional_missing: [...optionalDocs],
                     required: requiredDocs,
                     optional: optionalDocs,
+                    documents: {},
+                    rejection_reason: null,
                 },
             });
         }
@@ -1815,13 +1825,18 @@ const getDriverDocumentStatus = async (req, res) => {
             TAXI_PERMIT: documents.taxi_permit,
         };
 
+        const allDocumentMap = {
+            ...requiredDocumentMap,
+            EPIC_CARD: documents.epic_card,
+        };
+
         const uploaded = [];
         const missing = [];        // required but missing
         const optionalMissing = []; // optional but missing
 
         // Check required
         requiredDocs.forEach((type) => {
-            const file = requiredDocumentMap[type];
+            const file = allDocumentMap[type];
             if (file !== null && file !== undefined && file !== "") {
                 uploaded.push(type);
             } else {
@@ -1831,7 +1846,7 @@ const getDriverDocumentStatus = async (req, res) => {
 
         // Check optional — mark as uploaded if present, but don't fail if missing
         optionalDocs.forEach((type) => {
-            const file = requiredDocumentMap[type];
+            const file = allDocumentMap[type];
             if (file !== null && file !== undefined && file !== "") {
                 uploaded.push(type);
             } else {
@@ -1861,6 +1876,8 @@ const getDriverDocumentStatus = async (req, res) => {
                 required: requiredDocs,
                 optional: optionalDocs,
                 verification_status: documents.verification_status,
+                rejection_reason: documents.rejection_reason || null,
+                documents: allDocumentMap,
             },
         });
     } catch (error) {
@@ -2901,12 +2918,21 @@ const getOnboardingStatus = async (req, res) => {
     try {
         const driver_id = req.user.userId;
 
+        const driverRes = await pool.query(
+            `SELECT verification_status, is_blocked
+             FROM public.drivers
+             WHERE id = $1
+             LIMIT 1`,
+            [driver_id]
+        );
+        const driverAccount = driverRes.rows[0] || {};
+
         // ---------- DOCUMENTS ----------
         const docRes = await pool.query(
             `SELECT
          driver_photo, driving_license, address_proof, pan_card, epic_card,
          vehicle_rc, vehicle_fitness_certificate, taxi_permit,
-         verification_status
+         verification_status, rejection_reason
        FROM public.driver_documents
        WHERE driver_id = $1`,
             [driver_id]
@@ -2926,10 +2952,12 @@ const getOnboardingStatus = async (req, res) => {
         let documentsSubmitted = false;
         let documentsPending = [...requiredDocs];
         let documentVerificationStatus = null;
+        let documentRejectionReason = null;
 
         if (docRes.rows.length > 0) {
             const doc = docRes.rows[0];
             documentVerificationStatus = doc.verification_status;
+            documentRejectionReason = doc.rejection_reason || null;
             documentsPending = requiredDocs.filter((k) => !doc[k]);
             documentsSubmitted = documentsPending.length === 0;
         }
@@ -2973,6 +3001,8 @@ const getOnboardingStatus = async (req, res) => {
             success: true,
             data: {
                 can_go_online: canGoOnline,
+                driver_verification_status: driverAccount.verification_status || "PENDING",
+                is_blocked: Boolean(driverAccount.is_blocked),
 
                 documents: {
                     submitted: documentsSubmitted,
@@ -2980,6 +3010,7 @@ const getOnboardingStatus = async (req, res) => {
                     pending: documentsPending,
                     pending_count: documentsPending.length,
                     verification_status: documentVerificationStatus,
+                    rejection_reason: documentRejectionReason,
                 },
 
                 vehicle: {
@@ -3133,6 +3164,11 @@ const savePushToken = async (req, res) => {
         if (!push_token) {
             return res.status(400).json({ success: false, message: "Push token required" });
         }
+        // Clear this device token from any other driver account (e.g. account switch on same phone)
+        await pool.query(
+            `UPDATE public.drivers SET push_token = NULL, updated_at = NOW() WHERE push_token = $1 AND id <> $2`,
+            [push_token, driver_id]
+        );
         await pool.query(
             `UPDATE public.drivers SET push_token = $1, updated_at = NOW() WHERE id = $2`,
             [push_token, driver_id]
@@ -3141,6 +3177,39 @@ const savePushToken = async (req, res) => {
     } catch (e) {
         console.error("savePushToken error:", e);
         return res.status(500).json({ success: false, message: e.message });
+    }
+};
+
+const logoutDriver = async (req, res) => {
+    try {
+        const driver_id = req.user.userId;
+
+        await pool.query(
+            `UPDATE public.drivers
+             SET is_online = false,
+                 is_available = false,
+                 push_token = NULL,
+                 session_token = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1`,
+            [driver_id]
+        );
+
+        try {
+            const { onlineDrivers } = require("../../sockets/socketStore");
+            onlineDrivers.delete(Number(driver_id));
+        } catch {}
+
+        return res.status(200).json({
+            success: true,
+            message: "Driver logged out and set offline",
+        });
+    } catch (error) {
+        console.error("Logout Driver Error:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Failed to logout driver",
+        });
     }
 };
 
@@ -3164,6 +3233,13 @@ const getDriverWallet = async (req, res) => {
 
 const rechargeDriverWallet = async (req, res) => {
     try {
+        if (process.env.NODE_ENV === "production") {
+            return res.status(403).json({
+                success: false,
+                message: "Direct wallet recharge is disabled in production. Use Razorpay checkout.",
+            });
+        }
+
         const driver_id = req.user.userId;
         const { amount } = req.body;
 
@@ -3216,7 +3292,70 @@ const updateMuteStatus = async (req, res) => {
 };
 
 
+const resendDriverOTP = async (req, res) => {
+    try {
+        const errors = validationResult(req);
+        if (!errors.isEmpty()) {
+            return res.status(400).json({
+                success: false,
+                errors: errors.array(),
+            });
+        }
+
+        const { driver_id } = req.body;
+
+        const driverRes = await pool.query(
+            `SELECT id, full_name, email
+             FROM public.drivers
+             WHERE id = $1
+             LIMIT 1`,
+            [driver_id]
+        );
+
+        if (driverRes.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Driver not found",
+            });
+        }
+
+        const driver = driverRes.rows[0];
+        const otp = generateOTP();
+        const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+        await pool.query(
+            `INSERT INTO public.driver_otps (driver_id, otp, expires_at)
+             VALUES ($1, $2, $3)`,
+            [driver_id, otp, expiresAt]
+        );
+
+        try {
+            await sendOtpEmail({
+                toEmail: driver.email,
+                toName: driver.full_name,
+                otpCode: otp,
+                purpose: "registration",
+            });
+        } catch (e) {
+            console.error("Resend driver OTP email error:", e?.message);
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "OTP resent successfully",
+        });
+    } catch (error) {
+        console.error("Resend Driver OTP Error:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Internal Server Error",
+        });
+    }
+};
+
 module.exports = {
+    logoutDriver,
+    resendDriverOTP,
     updateMuteStatus,
     uploadDriverAvatar,
     loginDriver,
@@ -3251,5 +3390,8 @@ module.exports = {
     getPendingPayments,
     getDriverRideById,
     rechargeDriverWallet,
-    savePushToken
+    savePushToken,
+    forgotDriverPassword,
+    verifyDriverResetOtp,
+    resetDriverPassword,
 };

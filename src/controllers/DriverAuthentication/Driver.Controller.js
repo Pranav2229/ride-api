@@ -3103,11 +3103,28 @@ const getDriverRideById = async (req, res) => {
         }
 
         const { rows: [ride] } = await pool.query(
-            `SELECT id, user_id, driver_id, ride_status,
-              payment_method, payment_status, final_amount
-       FROM rides
-       WHERE id = $1 AND driver_id = $2
-       LIMIT 1`,
+            `SELECT r.id, r.user_id, r.driver_id, r.ride_unique_id, r.ride_status,
+                    r.pickup_address, r.pickup_latitude, r.pickup_longitude,
+                    r.drop_address, r.drop_latitude, r.drop_longitude,
+                    r.distance, r.estimated_time,
+                    r.fare_amount, r.discount_amount, r.tax_amount, r.final_amount,
+                    r.commission_amount, r.net_amount,
+                    r.payment_method, r.payment_status, r.created_at
+             FROM public.rides r
+             WHERE r.id = $1
+               AND (
+                 r.driver_id = $2
+                 OR (
+                   r.ride_status = 'SEARCHING'
+                   AND EXISTS (
+                     SELECT 1 FROM public.drivers d
+                     WHERE d.id = $2
+                       AND d.verification_status = 'APPROVED'
+                       AND d.is_blocked = false
+                   )
+                 )
+               )
+             LIMIT 1`,
             [id, driverId]
         );
 

@@ -7,6 +7,27 @@ const {
 } = require("../socketStore");
 const expo = new Expo();
 
+// Track (rideId -> Set<driverId>) already notified via Expo push to avoid 30s re-broadcast spam
+const pushedRideDrivers = new Map();
+
+const markDriverPushed = (rideId, driverId) => {
+    if (!rideId || !driverId) return;
+    const key = Number(rideId);
+    if (!pushedRideDrivers.has(key)) {
+        if (pushedRideDrivers.size >= 500) {
+            const oldestKey = pushedRideDrivers.keys().next().value;
+            pushedRideDrivers.delete(oldestKey);
+        }
+        pushedRideDrivers.set(key, new Set());
+    }
+    pushedRideDrivers.get(key).add(Number(driverId));
+};
+
+const hasDriverBeenPushed = (rideId, driverId) => {
+    const set = pushedRideDrivers.get(Number(rideId));
+    return Boolean(set && set.has(Number(driverId)));
+};
+
 // before adding ringtown
 // const emitRideToDrivers = (drivers, rideData) => {
 //     const io = getIO();
@@ -26,35 +47,46 @@ const expo = new Expo();
 const emitRideToDrivers = async (drivers, rideData, options = {}) => {
     const io = getIO();
     const isBoost = Boolean(options?.isBoost);
+    const isRebroadcast = Boolean(options?.isRebroadcast);
     let pushMessages = [];
 
     drivers.forEach(driver => {
+        const driverId = Number(driver.driver_id);
+        const socketId = onlineDrivers.get(driverId);
+        const activeSocket = socketId ? io.sockets.sockets.get(socketId) : null;
+        const hasLiveForegroundSocket = Boolean(activeSocket && activeSocket.connected);
+
         // 1. Socket (foreground - app is open)
-        const socketId = onlineDrivers.get(Number(driver.driver_id));
-        if (socketId) {
+        if (hasLiveForegroundSocket) {
             io.to(socketId).emit("new_ride", rideData);
             if (isBoost) {
                 io.to(socketId).emit("ride_fare_updated", rideData);
             }
-            console.log(`✅ ${isBoost ? "boosted new_ride" : "new_ride"} emitted to driver ${driver.driver_id}`);
+            console.log(`✅ ${isBoost ? "boosted new_ride" : "new_ride"} emitted to driver ${driverId}`);
+            return; // Driver already received live foreground popup — skip duplicate push banner
         } else {
-            console.log(`❌ No socketId for driver ${driver.driver_id}`);
+            console.log(`❌ No live socket for driver ${driverId} — falling back to push`);
         }
-        console.log("Token type:", typeof driver.push_token, "Value:", driver.push_token);
-        // 2. Push notification (background - app minimized or killed)
-        if (driver.push_token && Expo.isExpoPushToken(driver.push_token)) {
 
+        // 2. Push notification (background/killed or socket disconnected)
+        // Skip duplicate pushes on 30s scheduler re-broadcasts unless it's a fare boost
+        if (isRebroadcast && !isBoost && hasDriverBeenPushed(rideData.id, driverId)) {
+            return;
+        }
+
+        if (driver.push_token && Expo.isExpoPushToken(driver.push_token)) {
             const isMuted = driver.is_phone_muted === true;
 
             pushMessages.push({
                 to: driver.push_token,
-                sound: isMuted ? null : 'ride_ringtone.mp3', // ✅ Now it respects silent mode
+                sound: isMuted ? null : 'ride_ringtone.mp3',
                 title: isBoost ? 'Boosted Ride Request! 🔥' : 'New Ride Request! 🚕',
                 body: `Pickup: ${rideData.pickup_address} | Fare: ₹${rideData.final_amount}`,
                 priority: 'high',
                 channelId: isMuted ? 'ride-alerts-silent' : 'ride-alerts',
                 data: { rideId: rideData.id },
             });
+            markDriverPushed(rideData.id, driverId);
         }
     });
 

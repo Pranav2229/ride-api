@@ -302,6 +302,28 @@ const emitDriverKycUpdate = (driverId, status, reason = null) => {
     }
 };
 
+const emitPaymentIssueReported = (userId, data) => {
+    try {
+        const io = getIO();
+        if (!io || !userId) return;
+
+        const payload = {
+            ...data,
+            rideId: data?.ride_id ?? data?.rideId,
+            ride_id: data?.ride_id ?? data?.rideId,
+            reportedAt: new Date().toISOString(),
+        };
+
+        const userSocket = onlineUsers.get(Number(userId));
+        if (userSocket) {
+            io.to(userSocket).emit("payment_issue_reported", payload);
+        }
+        io.to(`user:${Number(userId)}`).emit("payment_issue_reported", payload);
+    } catch (e) {
+        console.error("emitPaymentIssueReported error:", e);
+    }
+};
+
 module.exports = {
     emitRideToDrivers,
     emitRideAccepted,
@@ -312,6 +334,7 @@ module.exports = {
     emitRideCancelled,
     emitRidePaid,
     emitPaymentCompleted,
+    emitPaymentIssueReported,
     emitDriverKycUpdate
 };
 

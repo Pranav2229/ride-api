@@ -236,6 +236,56 @@ const LANDMARK_MAP = {
   "isbt": { checkpoint: "HIGH_SCHOOL", fare: 200 },
 };
 
+const KOHIMA_BOUNDS = {
+  minLat: 25.55,
+  maxLat: 25.75,
+  minLng: 94.00,
+  maxLng: 94.20,
+};
+
+const DEFAULT_COMMISSION_RULES = {
+  KOHIMA_CHECKPOINT: {
+    region_code: "KOHIMA",
+    pricing_mode: "KOHIMA_CHECKPOINT",
+    rate_percent: 15,
+    min_commission: 7,
+    max_commission: 15,
+    rounding_mode: "FLOOR",
+  },
+  DISTANCE_FALLBACK: {
+    region_code: "DEFAULT",
+    pricing_mode: "DISTANCE_FALLBACK",
+    rate_percent: 15,
+    min_commission: 0,
+    max_commission: null,
+    rounding_mode: "ROUND",
+  },
+};
+
+function hasValidCoordPair(lat, lng) {
+  if (lat === null || lat === undefined || lng === null || lng === undefined) return false;
+  if (lat === "" || lng === "") return false;
+  const numLat = Number(lat);
+  const numLng = Number(lng);
+  return Number.isFinite(numLat) && Number.isFinite(numLng);
+}
+
+function isInKohimaBounds(lat, lng) {
+  if (!hasValidCoordPair(lat, lng)) return false;
+  const numLat = Number(lat);
+  const numLng = Number(lng);
+  return (
+    numLat >= KOHIMA_BOUNDS.minLat &&
+    numLat <= KOHIMA_BOUNDS.maxLat &&
+    numLng >= KOHIMA_BOUNDS.minLng &&
+    numLng <= KOHIMA_BOUNDS.maxLng
+  );
+}
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /**
  * Normalizes text string for fuzzy landmark lookup
  */
@@ -248,24 +298,36 @@ function normalizeName(str) {
     .trim();
 }
 
+function matchesWholePhrase(cleanText, phrase) {
+  if (!cleanText || !phrase) return false;
+  const regex = new RegExp(`(?:^|\\s)${escapeRegExp(phrase)}(?:\\s|$)`, "i");
+  return regex.test(cleanText);
+}
+
 /**
- * Identifies whether an address contains a known landmark
+ * Identifies whether an address contains a known landmark (whole-word/phrase match)
  */
 function identifyLandmark(address) {
   if (!address) return null;
   const clean = normalizeName(address);
 
   // Exact checkpoint checks
-  if (clean.includes("high school")) return { name: "High School Junction", key: "high school junction", ...LANDMARK_MAP["high school junction"] };
-  if (clean.includes("razhu")) return { name: "Razhu Point", key: "razhu point", ...LANDMARK_MAP["razhu point"] };
-  if (clean.includes("pr hill")) return { name: "PR Hill Junction", key: "pr hill junction", ...LANDMARK_MAP["pr hill junction"] };
+  if (matchesWholePhrase(clean, "high school") || matchesWholePhrase(clean, "high school junction")) {
+    return { name: "High School Junction", key: "high school junction", ...LANDMARK_MAP["high school junction"] };
+  }
+  if (matchesWholePhrase(clean, "razhu") || matchesWholePhrase(clean, "razhu point")) {
+    return { name: "Razhu Point", key: "razhu point", ...LANDMARK_MAP["razhu point"] };
+  }
+  if (matchesWholePhrase(clean, "pr hill") || matchesWholePhrase(clean, "pr hill junction")) {
+    return { name: "PR Hill Junction", key: "pr hill junction", ...LANDMARK_MAP["pr hill junction"] };
+  }
 
-  // Longest substring match across known landmarks
+  // Longest whole-phrase match across known landmarks (prevents "ati" matching "station"/"chhatrapati")
   let bestMatch = null;
   let maxLen = 0;
 
   for (const [key, val] of Object.entries(LANDMARK_MAP)) {
-    if (clean.includes(key) && key.length > maxLen) {
+    if (matchesWholePhrase(clean, key) && key.length > maxLen) {
       maxLen = key.length;
       bestMatch = { name: key, key, ...val };
     }
@@ -274,15 +336,51 @@ function identifyLandmark(address) {
   return bestMatch;
 }
 
+function computeCommissionWithRule(originalFare, rule = DEFAULT_COMMISSION_RULES.KOHIMA_CHECKPOINT) {
+  const fare = Number(originalFare || 0);
+  const rate = Number(rule?.rate_percent ?? 15);
+  const minComm = Number(rule?.min_commission ?? 0);
+  const maxComm =
+    rule?.max_commission !== null && rule?.max_commission !== undefined && rule?.max_commission !== ""
+      ? Number(rule.max_commission)
+      : null;
+  const rounding = String(rule?.rounding_mode || "ROUND").toUpperCase();
+
+  if (!Number.isFinite(fare) || fare <= 0) {
+    return minComm > 0 ? minComm : 0;
+  }
+
+  const raw = fare * (rate / 100);
+  let computed;
+  if (rounding === "FLOOR") {
+    computed = Math.floor(raw);
+  } else if (rounding === "CEIL") {
+    computed = Math.ceil(raw);
+  } else {
+    computed = Math.round(raw * 100) / 100;
+  }
+
+  if (minComm > 0) {
+    computed = Math.max(minComm, computed);
+  }
+  if (maxComm !== null && Number.isFinite(maxComm) && maxComm > 0) {
+    computed = Math.min(maxComm, computed);
+  }
+
+  return Math.round(computed * 100) / 100;
+}
+
 /**
- * Calculates BuddyRide Platform Commission
- * Rule: 15% of original fare, rounded DOWN to a whole rupee,
- * with a minimum of ₹7 and a maximum of ₹15 per ride.
+ * Calculates BuddyRide Platform Commission (sync fallback or with loaded rules)
+ * - KOHIMA_CHECKPOINT: 15% floored, min ₹7, max ₹15
+ * - DISTANCE_FALLBACK (Outside Nagaland): 15% uncapped
  */
-function calculateCommission(originalFare) {
-  if (!originalFare || originalFare <= 0) return 7;
-  const computed = Math.floor(originalFare * 0.15);
-  return Math.min(15, Math.max(7, computed));
+function calculateCommission(originalFare, pricingMode = "KOHIMA_CHECKPOINT", commissionRules = null) {
+  const mode = String(pricingMode || "KOHIMA_CHECKPOINT").toUpperCase() === "DISTANCE_FALLBACK"
+    ? "DISTANCE_FALLBACK"
+    : "KOHIMA_CHECKPOINT";
+  const rule = commissionRules?.[mode] || DEFAULT_COMMISSION_RULES[mode];
+  return computeCommissionWithRule(originalFare, rule);
 }
 
 /**
@@ -298,16 +396,10 @@ function getCheckpointTransitFare(cpA, cpB) {
  * Resolves checkpoint zone from GPS coordinates within Greater Kohima
  */
 function getCheckpointFromCoords(lat, lng) {
-  if (lat === null || lat === undefined || lng === null || lng === undefined) return null;
-  const numLat = Number(lat);
-  const numLng = Number(lng);
-
-  if (isNaN(numLat) || isNaN(numLng)) return null;
-
-  // Greater Kohima coordinate boundary
-  if (numLat < 25.55 || numLat > 25.75 || numLng < 94.00 || numLng > 94.20) {
+  if (!isInKohimaBounds(lat, lng)) {
     return null; // outside Kohima urban zone
   }
+  const numLat = Number(lat);
 
   // Kohima spine partition by latitude
   // North section (High School zone)
@@ -324,6 +416,7 @@ function getCheckpointFromCoords(lat, lng) {
 
 /**
  * Core Fare Calculation using the Checkpoint & Landmark system
+ * Strictly enforces Kohima GPS boundaries when coordinates are present.
  */
 function calculateKohimaFare(
   pickupAddress,
@@ -333,27 +426,38 @@ function calculateKohimaFare(
   pickupLat = null,
   pickupLng = null,
   dropLat = null,
-  dropLng = null
+  dropLng = null,
+  commissionRules = null
 ) {
-  let pLandmark = identifyLandmark(pickupAddress);
-  let dLandmark = identifyLandmark(dropAddress);
+  const hasPickupCoords = hasValidCoordPair(pickupLat, pickupLng);
+  const hasDropCoords = hasValidCoordPair(dropLat, dropLng);
 
-  // If text didn't match a listed landmark, resolve by GPS coordinates
-  if (!pLandmark && pickupLat !== null && pickupLng !== null) {
-    pLandmark = getCheckpointFromCoords(pickupLat, pickupLng);
+  // Hard geo-fence: if either endpoint has coordinates outside Kohima, NEVER apply Kohima checkpoint rates
+  if (hasPickupCoords && !isInKohimaBounds(pickupLat, pickupLng)) {
+    return null;
   }
-  if (!dLandmark && dropLat !== null && dropLng !== null) {
-    dLandmark = getCheckpointFromCoords(dropLat, dropLng);
-  }
-
-  // If neither landmark could be identified and coordinates are outside Kohima,
-  // fallback to distance-based dynamic pricing
-  if (!pLandmark && !dLandmark) {
+  if (hasDropCoords && !isInKohimaBounds(dropLat, dropLng)) {
     return null;
   }
 
   // If total distance exceeds Kohima local boundary (> 15 km), fallback to distance pricing
   if (Number(distanceKm) > 15) {
+    return null;
+  }
+
+  let pLandmark = identifyLandmark(pickupAddress);
+  let dLandmark = identifyLandmark(dropAddress);
+
+  // If text didn't match a listed landmark, resolve by GPS coordinates inside Kohima
+  if (!pLandmark && hasPickupCoords) {
+    pLandmark = getCheckpointFromCoords(pickupLat, pickupLng);
+  }
+  if (!dLandmark && hasDropCoords) {
+    dLandmark = getCheckpointFromCoords(dropLat, dropLng);
+  }
+
+  // Both endpoints must resolve inside Kohima (prevents a non-Kohima text match from falling back to RAZHU_POINT)
+  if (!pLandmark || !dLandmark) {
     return null;
   }
 
@@ -414,8 +518,8 @@ function calculateKohimaFare(
     if (originalFare < 50) originalFare = 50;
   }
 
-  const commission = calculateCommission(originalFare);
-  const customerFare = originalFare + commission;
+  const commission = calculateCommission(originalFare, "KOHIMA_CHECKPOINT", commissionRules);
+  const customerFare = Math.round((originalFare + commission) * 100) / 100;
 
   return {
     pricing_mode: "KOHIMA_CHECKPOINT",
@@ -430,7 +534,7 @@ function calculateKohimaFare(
 }
 
 /**
- * Vehicle Fare Multiplier Table
+ * Vehicle Fare Multiplier Table (fallback if DB fare_rules table cannot be queried)
  */
 const VEHICLE_SPECS = [
   {
@@ -444,6 +548,8 @@ const VEHICLE_SPECS = [
     per_km_fallback: 6,
     per_min_fallback: 0.5,
     min_fare_fallback: 30,
+    surge_multiplier: 1.0,
+    night_multiplier: 1.2,
   },
   {
     vehicle_type: "Cab",
@@ -456,6 +562,8 @@ const VEHICLE_SPECS = [
     per_km_fallback: 12,
     per_min_fallback: 1.5,
     min_fare_fallback: 80,
+    surge_multiplier: 1.0,
+    night_multiplier: 1.3,
   },
   {
     vehicle_type: "SUV",
@@ -468,6 +576,8 @@ const VEHICLE_SPECS = [
     per_km_fallback: 18,
     per_min_fallback: 2.0,
     min_fare_fallback: 120,
+    surge_multiplier: 1.0,
+    night_multiplier: 1.3,
   },
   {
     vehicle_type: "Parcel",
@@ -480,8 +590,81 @@ const VEHICLE_SPECS = [
     per_km_fallback: 8,
     per_min_fallback: 0.75,
     min_fare_fallback: 40,
+    surge_multiplier: 1.0,
+    night_multiplier: 1.25,
   },
 ];
+
+function detectPricingMode(params = {}) {
+  const kohimaPricing = calculateKohimaFare(
+    params.pickup_address,
+    params.drop_address,
+    Number(params.distance_km ?? params.distance ?? 0),
+    Number(params.duration_min ?? params.estimated_time ?? 0),
+    params.pickup_latitude,
+    params.pickup_longitude,
+    params.drop_latitude,
+    params.drop_longitude
+  );
+  return kohimaPricing ? "KOHIMA_CHECKPOINT" : "DISTANCE_FALLBACK";
+}
+
+async function loadPricingConfigFromDb(pool) {
+  let fareRules = null;
+  let commissionRules = { ...DEFAULT_COMMISSION_RULES };
+
+  if (!pool) {
+    return { fareRules, commissionRules };
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `SELECT vehicle_type, display_name, icon, seats, description,
+              base_fare, per_km_rate, per_min_rate, min_fare,
+              surge_multiplier, night_multiplier, is_active, sort_order
+       FROM public.fare_rules
+       WHERE is_active = TRUE
+       ORDER BY sort_order ASC, id ASC`
+    );
+    if (rows && rows.length > 0) {
+      fareRules = rows;
+    }
+  } catch (err) {
+    console.warn("loadPricingConfigFromDb fare_rules fallback:", err.message);
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, region_code, region_name, pricing_mode,
+              rate_percent, min_commission, max_commission, rounding_mode, is_active
+       FROM public.commission_rules
+       WHERE is_active = TRUE`
+    );
+    if (rows && rows.length > 0) {
+      for (const r of rows) {
+        const mode = String(r.pricing_mode || "").toUpperCase();
+        if (mode === "KOHIMA_CHECKPOINT" || mode === "DISTANCE_FALLBACK") {
+          commissionRules[mode] = {
+            region_code: r.region_code,
+            pricing_mode: mode,
+            rate_percent: Number(r.rate_percent ?? 15),
+            min_commission: Number(r.min_commission ?? 0),
+            max_commission:
+              r.max_commission !== null && r.max_commission !== undefined
+                ? Number(r.max_commission)
+                : null,
+            rounding_mode: String(r.rounding_mode || "ROUND").toUpperCase(),
+          };
+        }
+      }
+    }
+  } catch (err) {
+    // Graceful fallback before manual SQL migration is applied
+    console.warn("loadPricingConfigFromDb commission_rules fallback:", err.message);
+  }
+
+  return { fareRules, commissionRules };
+}
 
 /**
  * Estimates fares for all vehicles based on Kohima Checkpoints with distance fallback
@@ -497,7 +680,11 @@ function estimateAllVehicleFares({
   duration_min = 0,
   is_night = false,
   vehicle_type = null,
+  fareRules = null,
+  commissionRules = null,
 }) {
+  const activeCommissionRules = commissionRules || DEFAULT_COMMISSION_RULES;
+
   const kohimaPricing = calculateKohimaFare(
     pickup_address,
     drop_address,
@@ -506,12 +693,37 @@ function estimateAllVehicleFares({
     pickup_latitude,
     pickup_longitude,
     drop_latitude,
-    drop_longitude
+    drop_longitude,
+    activeCommissionRules
   );
 
-  const nightMult = is_night ? 1.2 : 1.0;
+  // Merge DB fare_rules with VEHICLE_SPECS defaults (for Kohima multipliers)
+  const specMap = new Map(
+    VEHICLE_SPECS.map((s) => [s.vehicle_type.toLowerCase(), s])
+  );
 
-  const vehicleList = VEHICLE_SPECS.map((v) => {
+  const effectiveVehicles =
+    Array.isArray(fareRules) && fareRules.length > 0
+      ? fareRules.map((db) => {
+          const fallback = specMap.get(String(db.vehicle_type || "").toLowerCase());
+          return {
+            vehicle_type: db.vehicle_type,
+            display_name: db.display_name || fallback?.display_name || db.vehicle_type,
+            icon: db.icon || fallback?.icon || "car",
+            seats: db.seats || fallback?.seats || "1 Seat",
+            description: db.description || fallback?.description || "",
+            multiplier: fallback?.multiplier ?? 1.0,
+            base_fallback: Number(db.base_fare ?? fallback?.base_fallback ?? 20),
+            per_km_fallback: Number(db.per_km_rate ?? fallback?.per_km_fallback ?? 6),
+            per_min_fallback: Number(db.per_min_rate ?? fallback?.per_min_fallback ?? 0.5),
+            min_fare_fallback: Number(db.min_fare ?? fallback?.min_fare_fallback ?? 30),
+            surge_multiplier: Number(db.surge_multiplier ?? fallback?.surge_multiplier ?? 1.0),
+            night_multiplier: Number(db.night_multiplier ?? fallback?.night_multiplier ?? 1.2),
+          };
+        })
+      : VEHICLE_SPECS;
+
+  const vehicleList = effectiveVehicles.map((v) => {
     let originalFare = 0;
     let commission = 0;
     let customerFare = 0;
@@ -519,20 +731,23 @@ function estimateAllVehicleFares({
 
     if (kohimaPricing) {
       originalFare = Math.round(kohimaPricing.original_fare * v.multiplier);
-      commission = calculateCommission(originalFare);
-      customerFare = originalFare + commission;
       mode = "KOHIMA_CHECKPOINT";
+      commission = calculateCommission(originalFare, mode, activeCommissionRules);
+      customerFare = Math.round((originalFare + commission) * 100) / 100;
     } else {
-      // Fallback distance-based formula
+      // Outside Nagaland / distance fallback powered by DB public.fare_rules
       const dist = Number(distance_km) || 0;
       const dur = Number(duration_min) || 0;
-      const calc = v.base_fallback + dist * v.per_km_fallback + dur * v.per_min_fallback;
-      const baseTotal = Math.max(v.min_fare_fallback, Math.round(calc * nightMult));
-      commission = calculateCommission(baseTotal);
-      originalFare = baseTotal;
-      customerFare = originalFare + commission;
+      const mult = Number(v.surge_multiplier || 1) * (is_night ? Number(v.night_multiplier || 1.2) : 1);
+      const calc = (v.base_fallback + dist * v.per_km_fallback + dur * v.per_min_fallback) * mult;
+      const baseTotal = Math.max(v.min_fare_fallback, Math.round(calc * 100) / 100);
       mode = "DISTANCE_FALLBACK";
+      commission = calculateCommission(baseTotal, mode, activeCommissionRules);
+      originalFare = baseTotal;
+      customerFare = Math.round((originalFare + commission) * 100) / 100;
     }
+
+    const ruleUsed = activeCommissionRules[mode] || DEFAULT_COMMISSION_RULES[mode];
 
     return {
       vehicle_type: v.vehicle_type,
@@ -545,6 +760,7 @@ function estimateAllVehicleFares({
       commission: commission,           // BuddyRide platform fee
       customer_fare: customerFare,
       pricing_mode: mode,
+      commission_rate: Number(ruleUsed?.rate_percent ?? 15),
       checkpoints_crossed: kohimaPricing?.checkpoints_crossed || [],
     };
   });
@@ -558,12 +774,33 @@ function estimateAllVehicleFares({
   return vehicleList;
 }
 
+async function estimateAllVehicleFaresFromDb(pool, params) {
+  const { fareRules, commissionRules } = await loadPricingConfigFromDb(pool);
+  return estimateAllVehicleFares({
+    ...params,
+    fareRules,
+    commissionRules,
+  });
+}
+
+async function calculateCommissionFromDb(pool, originalFare, pricingMode = "KOHIMA_CHECKPOINT") {
+  const { commissionRules } = await loadPricingConfigFromDb(pool);
+  return calculateCommission(originalFare, pricingMode, commissionRules);
+}
+
 module.exports = {
   CHECKPOINTS,
   OFFICIAL_CHART,
   LANDMARK_MAP,
+  KOHIMA_BOUNDS,
+  DEFAULT_COMMISSION_RULES,
+  isInKohimaBounds,
   identifyLandmark,
   calculateCommission,
+  calculateCommissionFromDb,
   calculateKohimaFare,
+  detectPricingMode,
+  loadPricingConfigFromDb,
   estimateAllVehicleFares,
+  estimateAllVehicleFaresFromDb,
 };

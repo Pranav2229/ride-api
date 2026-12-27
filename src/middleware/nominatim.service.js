@@ -170,15 +170,19 @@ const reverseGeocode = async (lat, lng) => {
     const parts = [
       props.name,
       props.street,
-      props.district,
-      props.city,
+      props.locality || props.district,
+      props.city || props.county,
       props.state,
       props.country,
-    ].filter(Boolean);
+    ]
+      .map((p) => (p ? String(p).trim() : ""))
+      .filter(Boolean);
+
+    const uniqueParts = [...new Set(parts)];
 
     const result = {
-      description: parts.join(", ") || "Unknown location",
-      title: props.name || props.street || props.city || "Unknown",
+      description: uniqueParts.join(", ") || "Unknown location",
+      title: props.name || props.street || props.city || props.locality || "Unknown",
       latitude: latRes,
       longitude: lon,
       address: {

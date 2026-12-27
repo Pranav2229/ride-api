@@ -5,8 +5,13 @@ const {
     body,
     validationResult
 } = require("express-validator");
-const { emitPaymentCompleted } = require("../../sockets/RideSocket/ride.socket.js");
-const { calculateCommission } = require("../../services/pricing.service.js");
+const { emitPaymentCompleted, emitRidePaid } = require("../../sockets/RideSocket/ride.socket.js");
+const {
+    getDriverRideCommissionBalance,
+    applyDriverWalletTransaction,
+    resolveRideCommissionAndNet,
+} = require("../../utils/ridePayment.js");
+
 
 const Razorpay = require("razorpay");
 const crypto = require("crypto");
@@ -134,9 +139,14 @@ const verifyPayment = async (req, res) => {
             // ✅ RETURNING the ride fields we need for driver wallet credit + socket emit
             const { rows: [r] } = await client.query(
                 `UPDATE rides
-         SET payment_status='PAID', payment_id=$1, updated_at=NOW()
+         SET payment_status='PAID',
+             payment_id=$1,
+             payment_method=CASE WHEN LOWER(COALESCE(payment_method, '')) = 'cash' THEN 'UPI' ELSE payment_method END,
+             payment_failure_reason=NULL,
+             updated_at=NOW()
          WHERE id=$2 AND user_id=$3
-         RETURNING id, user_id, driver_id, final_amount, commission_amount, net_amount, payment_method`,
+         RETURNING id, user_id, driver_id, final_amount, commission_amount, net_amount, payment_method,
+                   pickup_address, drop_address, pickup_latitude, pickup_longitude, drop_latitude, drop_longitude, distance, estimated_time`,
                 [payment.id, payment.ride_id, userId]
             );
 
@@ -150,42 +160,33 @@ const verifyPayment = async (req, res) => {
 
             ride = r;
 
-            // Credit net earnings to driver wallet on online payment (skip cash rides)
-            if (ride.driver_id && String(ride.payment_method || "").toLowerCase() !== "cash") {
+            // Credit driver earnings on verified Razorpay payment (even if ride was originally Cash and later settled online)
+            if (ride.driver_id) {
                 const existingCredit = await client.query(
                     `SELECT id FROM public.driver_wallet_transactions
-                     WHERE ride_id = $1 AND driver_id = $2 AND type = 'CREDIT' LIMIT 1`,
+                     WHERE ride_id = $1 AND driver_id = $2 AND type = 'CREDIT'
+                       AND description NOT LIKE 'Commission refund for unpaid ride%'
+                     LIMIT 1`,
                     [ride.id, ride.driver_id]
                 ).catch(() => ({ rows: [] }));
 
-                const finalAmt = Number(ride.final_amount || 0);
-                let netAmount = Number(ride.net_amount || 0);
-                if (netAmount <= 0 && finalAmt > 0) {
-                    const comm = Number(ride.commission_amount || 0) > 0
-                        ? Number(ride.commission_amount)
-                        : calculateCommission(finalAmt);
-                    netAmount = Math.max(0, finalAmt - comm);
-                }
+                const { netAmount } = await resolveRideCommissionAndNet(client, ride);
+                const { netDebited } = await getDriverRideCommissionBalance(client, ride.id, ride.driver_id);
 
-                if (existingCredit.rows.length === 0 && netAmount > 0) {
-                    const driverRes = await client.query(
-                        `SELECT wallet_balance FROM public.drivers WHERE id = $1 FOR UPDATE`,
-                        [ride.driver_id]
-                    );
-                    if (driverRes.rows.length > 0) {
-                        const curBal = Number(driverRes.rows[0].wallet_balance || 0);
-                        const newBal = Number((curBal + netAmount).toFixed(2));
-                        await client.query(
-                            `UPDATE public.drivers SET wallet_balance = $1, updated_at = NOW() WHERE id = $2`,
-                            [newBal, ride.driver_id]
-                        );
-                        await client.query(
-                            `INSERT INTO public.driver_wallet_transactions
-                               (driver_id, type, amount, balance_after, ride_id, description, created_at)
-                             VALUES ($1, 'CREDIT', $2, $3, $4, $5, NOW())`,
-                            [ride.driver_id, netAmount, newBal, ride.id, `Online payment earnings for ride #${ride.id}`]
-                        ).catch((txErr) => console.warn("driver_wallet_transactions insert warning:", txErr.message));
-                    }
+                // If complete_ride SP already debited commission (netDebited > 0), add it back so driver nets exact netAmount
+                const creditToGive = Math.round((netAmount + netDebited) * 100) / 100;
+
+                if (existingCredit.rows.length === 0 && creditToGive > 0) {
+                    await applyDriverWalletTransaction(client, {
+                        driverId: ride.driver_id,
+                        type: "CREDIT",
+                        amount: creditToGive,
+                        rideId: ride.id,
+                        description:
+                            netDebited > 0
+                                ? `Online payment payout for ride #${ride.id} (net ₹${netAmount} + ₹${netDebited} commission offset)`
+                                : `Online payment earnings for ride #${ride.id}`,
+                    });
                 }
             }
 
@@ -206,6 +207,13 @@ const verifyPayment = async (req, res) => {
                 Number(ride.final_amount),
                 ride.payment_method
             );
+            if (ride.driver_id) {
+                emitRidePaid(ride.driver_id, {
+                    ride_id: ride.id,
+                    payment_status: "PAID",
+                    final_amount: ride.final_amount,
+                }, "DRIVER");
+            }
         }
 
         return res.json({ success: true, message: "Payment verified" });
@@ -390,7 +398,10 @@ const razorpayWebhook = async (req, res) => {
         // also flip the ride
         await pool.query(
             `UPDATE rides r
-       SET payment_status='PAID', updated_at=NOW()
+       SET payment_status='PAID',
+           payment_method=CASE WHEN LOWER(COALESCE(r.payment_method, '')) = 'cash' THEN 'UPI' ELSE r.payment_method END,
+           payment_failure_reason=NULL,
+           updated_at=NOW()
        FROM payments p
        WHERE p.gateway_order_id=$1 AND r.id = p.ride_id`,
             [payment.order_id]

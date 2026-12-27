@@ -18,8 +18,13 @@ const { searchPlaces } = require("../../middleware/nominatim.service.js");
 const { getRoute } = require("../../middleware/osrm.service.js");
 const { sendOtpEmail } = require("../../services/email.service.js");
 const { reverseGeocode } = require("../../middleware/nominatim.service.js");
-const { estimateAllVehicleFares, calculateCommission } = require("../../services/pricing.service.js");
+const {
+  estimateAllVehicleFaresFromDb,
+  calculateCommissionFromDb,
+  detectPricingMode,
+} = require("../../services/pricing.service.js");
 const { createPasswordResetHandlers } = require("../../utils/passwordReset.js");
+const { findCustomerUnpaidRide } = require("../../utils/ridePayment.js");
 
 const {
   forgotPassword: forgotUserPassword,
@@ -606,6 +611,37 @@ const updateUserProfile = async (req, res) => {
 //   }
 // };
 
+const PLACEHOLDER_ADDRESSES = new Set([
+  "",
+  "current location",
+  "your location",
+  "unknown location",
+  "unknown",
+  "selected location",
+]);
+
+const resolveAddressIfPlaceholder = async (address, lat, lng) => {
+  const cleaned = String(address || "").trim();
+  if (!PLACEHOLDER_ADDRESSES.has(cleaned.toLowerCase())) {
+    return cleaned;
+  }
+  const numLat = Number(lat);
+  const numLng = Number(lng);
+  if (!Number.isFinite(numLat) || !Number.isFinite(numLng)) {
+    return cleaned || "Current Location";
+  }
+  try {
+    const rev = await reverseGeocode(numLat, numLng);
+    const desc = String(rev?.description || "").trim();
+    if (desc && !PLACEHOLDER_ADDRESSES.has(desc.toLowerCase())) {
+      return desc;
+    }
+  } catch (e) {
+    console.warn("Placeholder address reverse geocode fallback:", e?.message);
+  }
+  return cleaned || "Current Location";
+};
+
 const createRide = async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -618,6 +654,17 @@ const createRide = async (req, res) => {
     }
 
     const user_id = req.user.userId;
+
+    // Block new ride booking if customer has an unresolved unpaid ride
+    const unpaidRide = await findCustomerUnpaidRide(pool, user_id);
+    if (unpaidRide) {
+      return res.status(400).json({
+        success: false,
+        code: "UNPAID_RIDE_EXISTS",
+        message: `You have an unpaid ride (${unpaidRide.ride_unique_id || `#${unpaidRide.id}`} for ₹${Number(unpaidRide.final_amount || 0).toFixed(2)}). Please complete that payment before booking a new ride.`,
+        data: { unpaid_ride: unpaidRide },
+      });
+    }
 
     const {
       pickup_address,
@@ -638,33 +685,102 @@ const createRide = async (req, res) => {
 
       payment_method,
       commission_amount,
-      net_amount
+      net_amount,
+      vehicle_type,
+      is_night,
+      original_fare
     } = req.body;
 
-    const numericFare = Number(fare_amount || 0);
     const numericDiscount = Math.max(0, Number(discount_amount || 0));
     const numericTax = Math.max(0, Number(tax_amount || 0));
-    const numericFinal = Number(final_amount || 0);
 
-    if (!Number.isFinite(numericFare) || numericFare <= 0 || !Number.isFinite(numericFinal) || numericFinal <= 0) {
+    // Resolve placeholder strings like "Current Location" to exact place name from GPS coordinates
+    const resolvedPickupAddress = await resolveAddressIfPlaceholder(
+      pickup_address,
+      pickup_latitude,
+      pickup_longitude
+    );
+    const resolvedDropAddress = await resolveAddressIfPlaceholder(
+      drop_address,
+      drop_latitude,
+      drop_longitude
+    );
+
+    let serverFareAmount = Number(fare_amount || 0);
+    let serverFinalAmount = Number(final_amount || 0);
+    let calcCommission = Number(commission_amount || 0);
+    let calcNetAmount = Number(net_amount || 0);
+    let resolvedPricingMode = detectPricingMode({
+      pickup_address: resolvedPickupAddress,
+      drop_address: resolvedDropAddress,
+      pickup_latitude,
+      pickup_longitude,
+      drop_latitude,
+      drop_longitude,
+      distance_km: Number(distance) || 0,
+      duration_min: Number(estimated_time) || 0,
+    });
+
+    // Server-side authoritative pricing lookup from DB rules when vehicle_type is supplied
+    if (vehicle_type) {
+      const serverEstimates = await estimateAllVehicleFaresFromDb(pool, {
+        pickup_address: resolvedPickupAddress,
+        drop_address: resolvedDropAddress,
+        pickup_latitude: pickup_latitude !== undefined ? Number(pickup_latitude) : null,
+        pickup_longitude: pickup_longitude !== undefined ? Number(pickup_longitude) : null,
+        drop_latitude: drop_latitude !== undefined ? Number(drop_latitude) : null,
+        drop_longitude: drop_longitude !== undefined ? Number(drop_longitude) : null,
+        distance_km: Number(distance) || 0,
+        duration_min: Number(estimated_time) || 0,
+        is_night: is_night === true || is_night === "true",
+        vehicle_type: String(vehicle_type).trim(),
+      });
+
+      if (serverEstimates.length > 0) {
+        const matched = serverEstimates[0];
+        resolvedPricingMode = matched.pricing_mode;
+        serverFareAmount = Number(matched.customer_fare);
+        calcCommission = Number(matched.commission);
+        calcNetAmount = Number(matched.original_fare);
+        const boundedDiscount = Math.min(numericDiscount, serverFareAmount);
+        serverFinalAmount = Math.max(
+          1,
+          Math.round((serverFareAmount - boundedDiscount + numericTax) * 100) / 100
+        );
+      }
+    } else {
+      if (!Number.isFinite(serverFareAmount) || serverFareAmount <= 0 || !Number.isFinite(serverFinalAmount) || serverFinalAmount <= 0) {
+        return res.status(400).json({ success: false, message: "Invalid fare amount" });
+      }
+      if (numericDiscount > serverFareAmount) {
+        return res.status(400).json({ success: false, message: "Discount cannot exceed fare amount" });
+      }
+      if (serverFinalAmount < Math.max(1, serverFareAmount - numericDiscount - 1)) {
+        return res.status(400).json({ success: false, message: "Invalid final fare calculation" });
+      }
+
+      const inferredBase =
+        Number(original_fare) > 0
+          ? Number(original_fare)
+          : calcNetAmount > 0
+            ? calcNetAmount
+            : serverFareAmount;
+
+      calcCommission = await calculateCommissionFromDb(pool, inferredBase, resolvedPricingMode);
+      calcNetAmount =
+        Number(original_fare) > 0
+          ? Number(original_fare)
+          : Math.max(0, Math.round((serverFinalAmount - calcCommission) * 100) / 100);
+    }
+
+    if (!Number.isFinite(serverFareAmount) || serverFareAmount <= 0 || !Number.isFinite(serverFinalAmount) || serverFinalAmount <= 0) {
       return res.status(400).json({ success: false, message: "Invalid fare amount" });
     }
-    if (numericDiscount > numericFare) {
+    if (numericDiscount > serverFareAmount) {
       return res.status(400).json({ success: false, message: "Discount cannot exceed fare amount" });
     }
-    if (numericFinal < Math.max(1, numericFare - numericDiscount - 1)) {
-      return res.status(400).json({ success: false, message: "Invalid final fare calculation" });
-    }
 
-    const calcCommission = Number(commission_amount) > 0
-      ? Number(commission_amount)
-      : calculateCommission(numericFare || numericFinal);
-
-    const calcNetAmount = Number(net_amount) > 0
-      ? Number(net_amount)
-      : Math.max(0, numericFinal - calcCommission);
-
-    // ✅ NEW: Validate wallet balance BEFORE creating the ride
+    // ✅ NEW: Validate wallet balance BEFORE creating the ride (using authoritative serverFinalAmount)
     if (payment_method === "Wallet") {
       const walletRes = await pool.query(
         `SELECT wallet_balance FROM public.users WHERE id = $1`,
@@ -676,18 +792,12 @@ const createRide = async (req, res) => {
       }
 
       const balance = Number(walletRes.rows[0].wallet_balance || 0);
-      const fare = Number(final_amount);
-
-      if (!Number.isFinite(fare) || fare <= 0) {
-        return res.status(400).json({ success: false, message: "Invalid fare amount" });
-      }
-
-      if (balance < fare) {
+      if (balance < serverFinalAmount) {
         return res.status(400).json({
           success: false,
-          message: `Insufficient wallet balance. Need ₹${fare.toFixed(2)}, have ₹${balance.toFixed(2)}. Please add money to your wallet.`,
+          message: `Insufficient wallet balance. Need ₹${serverFinalAmount.toFixed(2)}, have ₹${balance.toFixed(2)}. Please add money to your wallet.`,
           field: "wallet_balance",
-          required: fare,
+          required: serverFinalAmount,
           available: balance,
         });
       }
@@ -733,21 +843,21 @@ const createRide = async (req, res) => {
         ride_unique_id,
         user_id,
 
-        pickup_address,
+        resolvedPickupAddress,
         pickup_latitude,
         pickup_longitude,
 
-        drop_address,
+        resolvedDropAddress,
         drop_latitude,
         drop_longitude,
 
         distance,
         estimated_time,
 
-        fare_amount,
-        discount_amount,
-        tax_amount,
-        final_amount,
+        serverFareAmount,
+        numericDiscount,
+        numericTax,
+        serverFinalAmount,
 
         payment_method,
         ride_otp
@@ -770,22 +880,35 @@ const createRide = async (req, res) => {
       });
     }
 
-    // Store Kohima BuddyRide commission & driver net amount
+    // Store authoritative commission, driver net amount, and pricing_mode
     try {
       await pool.query(
         `UPDATE public.rides
          SET commission_amount = $1,
-             net_amount = $2
-         WHERE ride_unique_id = $3`,
-        [calcCommission, calcNetAmount, ride_unique_id]
+             net_amount = $2,
+             pricing_mode = $3
+         WHERE ride_unique_id = $4`,
+        [calcCommission, calcNetAmount, resolvedPricingMode, ride_unique_id]
       );
     } catch (colErr) {
-      console.warn("Could not set commission_amount/net_amount on rides (ensure DB migration is applied):", colErr.message);
+      // Fallback if pricing_mode column hasn't been added to public.rides yet
+      try {
+        await pool.query(
+          `UPDATE public.rides
+           SET commission_amount = $1,
+               net_amount = $2
+           WHERE ride_unique_id = $3`,
+          [calcCommission, calcNetAmount, ride_unique_id]
+        );
+      } catch (fallbackErr) {
+        console.warn("Could not set commission_amount/net_amount on rides (ensure DB migration is applied):", fallbackErr.message);
+      }
     }
 
     if (response.data) {
       response.data.commission_amount = calcCommission;
       response.data.net_amount = calcNetAmount;
+      response.data.pricing_mode = resolvedPricingMode;
     }
 
     const nearbyDrivers =
@@ -2258,10 +2381,15 @@ const estimateFares = async (req, res) => {
       drop_longitude,
     } = req.body;
 
-    // Calculate fares using Kohima Checkpoint & Landmark system with fallback
-    const vehicles = estimateAllVehicleFares({
-      pickup_address,
-      drop_address,
+    const [resolvedPickupAddress, resolvedDropAddress] = await Promise.all([
+      resolveAddressIfPlaceholder(pickup_address, pickup_latitude, pickup_longitude),
+      resolveAddressIfPlaceholder(drop_address, drop_latitude, drop_longitude),
+    ]);
+
+    // Calculate fares from DB fare_rules + commission_rules (with Kohima Checkpoint local pricing)
+    const vehicles = await estimateAllVehicleFaresFromDb(pool, {
+      pickup_address: resolvedPickupAddress,
+      drop_address: resolvedDropAddress,
       pickup_latitude: pickup_latitude !== undefined ? Number(pickup_latitude) : null,
       pickup_longitude: pickup_longitude !== undefined ? Number(pickup_longitude) : null,
       drop_latitude: drop_latitude !== undefined ? Number(drop_latitude) : null,
@@ -2482,22 +2610,11 @@ const rateRide = async (req, res) => {
 const getUnpaidRides = async (req, res) => {
   try {
     const userId = req.user.userId;
-    const { rows } = await pool.query(
-      `SELECT id, ride_unique_id, ride_status, payment_status, payment_method,
-              final_amount, pickup_address, drop_address, ride_completed_at
-       FROM rides
-       WHERE user_id = $1
-         AND ride_status = 'COMPLETED'
-         AND payment_status <> 'PAID'
-         AND payment_method <> 'Cash'
-       ORDER BY ride_completed_at DESC NULLS LAST
-       LIMIT 1`,
-      [userId]
-    );
+    const unpaidRide = await findCustomerUnpaidRide(pool, userId);
 
     return res.json({
       success: true,
-      data: rows.length > 0 ? rows[0] : null,
+      data: unpaidRide,
     });
   } catch (e) {
     console.error("getUnpaidRides error:", e);
@@ -2635,8 +2752,9 @@ const boostRideFare = async (req, res) => {
     const newFareAmount = Number((currentFare + extra).toFixed(2));
     const newFinalAmount = Number((currentFinal + extra).toFixed(2));
 
-    // Recalculate commission using the current platform formula
-    const newCommission = calculateCommission(newFareAmount);
+    // Recalculate commission using DB rules matching ride region (Kohima vs Outside Nagaland)
+    const pricingMode = detectPricingMode(ride);
+    const newCommission = await calculateCommissionFromDb(pool, newFareAmount, pricingMode);
     const newNetAmount = Math.max(0, Number((newFareAmount - newCommission).toFixed(2)));
 
     // Validate wallet balance if customer is paying via Wallet
